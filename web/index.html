@@ -938,7 +938,8 @@
     const name = inst.instance.name;
     // Stopping a stack removes its containers, so its images look unused.
     // Name them, because "all unused images" would delete exactly those.
-    const stopped = (inst.stacks || []).filter((s) => s.stopped).map((s) => s.name);
+    // An Arcane project that was brought down has no containers either.
+    const stopped = (inst.stacks || []).filter((s) => s.stopped || s.deployed === false).map((s) => s.name);
     const stoppedWarning = stopped.length
       ? `<div class="chk"><span class="danger">⚠ ${plural(stopped.length, "stopped stack")} on this instance (${esc(stopped.join(", "))}). Stopping a stack removes its containers, so its images and volumes look unused — the two ticked-off options below would delete them.</span></div>`
       : "";

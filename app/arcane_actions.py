@@ -13,6 +13,10 @@ and a container can exit a second later.
 
 Only what Arcane owns, or nobody does, is changed here. A Portainer or
 Komodo stack that Arcane can see is refused, whatever the page sent.
+
+Cleaning up is the exception, and for the reason it is with Portainer: it is
+done to a host, not to a stack. Leftover images and unused networks belong
+to no manager.
 """
 
 import asyncio
@@ -29,7 +33,8 @@ from .arcane import (
     is_arcane_image,
 )
 from .errors import NotFound, Refused, UpstreamFailed, describe
-from .operations import Job, Operations, Timed, container_key, stack_key
+from .actions import prune_endpoints
+from .operations import Job, Operations, Timed, container_key, prune_key, stack_key
 from .outcome import fingerprint
 from .portainer import container_name, is_restruo_image
 
@@ -297,6 +302,26 @@ class ArcaneActions:
             return timed.fail(describe(exc))
         return timed.ok("Started." if running else "Stopped.")
 
-    async def prune(self, client: ArcaneClient, iid: int, **_) -> dict:
-        raise Refused("Clean-up is not done through Arcane from here — use Arcane's own "
-                      "prune, which knows what its projects still need.")
+    async def prune(
+        self, client: ArcaneClient, iid: int, *,
+        images: bool, all_images: bool, networks: bool, volumes: bool,
+    ) -> dict:
+        """Remove unused Docker leftovers on every host this manager reaches.
+        A host whose agent is not connected is named in the errors and the
+        rest are still cleaned."""
+        try:
+            environments = await client.list_environments()
+        except Exception as exc:
+            raise UpstreamFailed(f"Could not list environments: {describe(exc)}")
+        reachable = [{"Id": e["id"]} for e in environments
+                     if e["enabled"] and e["connected"] is not False]
+        skipped = [f"{e['name']}: its agent is not connected, so it was not cleaned"
+                   for e in environments if e["enabled"] and e["connected"] is False]
+        async with self.ops.exclusive(prune_key(iid)):
+            summary = await prune_endpoints(
+                client, reachable, images=images, all_images=all_images,
+                networks=networks, volumes=volumes,
+            )
+        summary["errors"].extend(skipped)
+        summary["ok"] = not summary["errors"]
+        return summary

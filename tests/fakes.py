@@ -131,6 +131,13 @@ class FakeArcaneServer:
         self.after_deploy = None
         # A deploy stream that stops without saying it is done.
         self.cut_streams = False
+        # What cleaning up would find, per environment.
+        self.networks: dict[str, list[dict]] = {}
+        self.dangling: dict[str, list[str]] = {}
+        self.unused_images: dict[str, list[str]] = {}
+        self.unused_volumes: dict[str, list[str]] = {}
+        self.volumes: dict[str, list[str]] = {}     # every volume's name
+        self.bodies: list[tuple[str, dict]] = []
         self.page_sizes: list[int] = []
 
     def add_environment(self, env_id: str, name: str, *, hostname: str | None = None, **extra):
@@ -237,6 +244,46 @@ class FakeArcaneServer:
             if what == "system/docker/info":
                 return httpx.Response(200, json={"Name": self.docker_names.get(env_id, ""),
                                                  "ID": "engine"})
+            if what == "networks":
+                return page(self.networks.get(env_id, []))
+            if what == "volumes":
+                return page([{"name": n, "inUse": n not in self.unused_volumes.get(env_id, [])}
+                             for n in self.volumes.get(env_id, [])])
+            if request.method == "DELETE" and parts[2] == "networks":
+                self.actions.append(("network", parts[3], "delete"))
+                listed = self.networks.get(env_id, [])
+                network = next((n for n in listed if n["id"] == parts[3]), None)
+                if network is None:
+                    return problem(404, "Not Found", "network not found")
+                if network.get("stuck"):
+                    return problem(409, "Conflict", "network has active endpoints")
+                listed.remove(network)
+                return httpx.Response(200, json={"success": True, "data": {"message": "removed"}})
+            if request.method == "POST" and parts[2:] in (["images", "prune"], ["volumes", "prune"],
+                                                          ["networks", "prune"], ["system", "prune"]):
+                import json as jsonlib
+                body = jsonlib.loads(request.content or b"{}")
+                self.bodies.append((what, body))
+                self.actions.append((parts[2], env_id, "prune"))
+                if parts[2] == "images":
+                    gone = list(self.dangling.pop(env_id, []))
+                    if body.get("dangling") is False:
+                        gone += self.unused_images.pop(env_id, [])
+                    return httpx.Response(200, json={"success": True, "data": {
+                        "imagesDeleted": gone, "spaceReclaimed": 1000 * len(gone)}})
+                if parts[2] == "system":
+                    # Only volumes may be asked for; anything else here would
+                    # be Arcane removing stopped containers or live networks.
+                    others = {k: (v or {}).get("mode") for k, v in body.items() if k != "volumes"}
+                    if set(others) != {"containers", "images", "networks", "buildCache"} \
+                            or set(others.values()) != {"none"}:
+                        return problem(500, "Error", f"system prune asked for more than volumes: {others}")
+                    if (body.get("volumes") or {}).get("mode") == "all":
+                        for name in self.unused_volumes.pop(env_id, []):
+                            self.volumes[env_id].remove(name)
+                    return httpx.Response(200, json={"success": True, "data": {
+                        "success": True, "volumeSpaceReclaimed": 5000, "spaceReclaimed": 5000}})
+                return problem(500, "Error", "Restruo must not use Arcane's own network or volume prune")
             if request.method == "POST":
                 return self._act(env_id, parts[2:], request, problem)
         return problem(404, "Not Found", f"no route {path}")

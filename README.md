@@ -204,8 +204,9 @@ An Arcane project gets the same three buttons as a Portainer stack, done by Arca
 - **Start** brings it up.
 
 Update badges for Arcane's projects are Arcane's own findings — it already checks the
-registries, with its own logins. Restruo does not clean up through Arcane; use Arcane's
-prune for that. [What it asks of Arcane](docs/arcane-api.md) is written down, with the API
+registries, with its own logins. **Clean up** works on an Arcane instance as it does on a
+Portainer one, with the same choices and the same care: a stopped container's network is
+kept. [What it asks of Arcane](docs/arcane-api.md) is written down, with the API
 description it was built from.
 
 Two managers pointed at one Docker host both see every container on it. Restruo shows
@@ -348,7 +349,7 @@ Session-cookie requests that change something must also send `X-Restruo: 1`; bas
 
 For an Arcane instance the stack id is the project's id, and the stack routes take
 `?endpointId=` too: a project is found on its host. Any of these routes answers `400` for
-something another manager owns, and prune does for an Arcane instance.
+something another manager owns.
 
 ## Deployment notes
 

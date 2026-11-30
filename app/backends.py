@@ -92,6 +92,7 @@ class ArcaneBackend(Backend):
     kind = ownership.ARCANE
     label = "Arcane"
     can_act = True
+    can_prune = True
 
     def _describe(self, iid: int, version: str) -> dict:
         about = self.describe_instance(iid)

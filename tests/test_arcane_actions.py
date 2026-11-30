@@ -30,6 +30,7 @@ class Checker:
 def quick(monkeypatch):
     monkeypatch.setattr(timing, "DEPLOY_POLL_SECONDS", 0)
     monkeypatch.setattr(timing, "CONTAINER_POLL_SECONDS", 0)
+    monkeypatch.setattr("app.arcane.VOLUME_RECOUNT_SECONDS", 0)
     monkeypatch.setattr(timing, "JOB_SYNC_WAIT_SECONDS", 5)
 
 
@@ -292,3 +293,136 @@ async def test_the_learned_directory_is_what_makes_a_project_arcanes():
     ("traefik/whoami", False), ("someone/arcane-tools:1", False), ("", False)])
 def test_which_images_are_arcane_itself(image, own):
     assert is_arcane_image(image) is own
+
+
+# --- cleaning up -------------------------------------------------------------------
+
+def with_leftovers():
+    server = lab()
+    server.add_environment("env2", "docker-apps", hostname="docker-apps")
+    server.dangling = {"env1": ["sha256:a", "sha256:b"], "env2": ["sha256:c"]}
+    server.unused_images = {"env1": ["nginx:1.25"]}
+    server.unused_volumes = {"env1": ["old-data"]}
+    server.volumes = {"env1": ["db-data", "old-data"]}
+    net = lambda nid, name, **more: {"id": nid, "name": name, "scope": "local",  # noqa: E731
+                                     "inUse": False, "isDefault": False, **more}
+    server.networks["env1"] = [
+        net("n-bridge", "bridge", isDefault=True),
+        net("n-live", "whoami_default", inUse=True),
+        net("n-stopped", "paused_default"),
+        net("n-gone", "leftover_default"),
+        net("n-swarm", "ingress", scope="swarm"),
+    ]
+    live, stopped = server.containers["env1"][0], server.containers["env1"][1]
+    live["networkSettings"] = {"networks": {"whoami_default": {"networkId": "n-live"}}}
+    live["hostConfig"] = {"networkMode": "whoami_default"}
+    # A stopped container: Docker calls its network unused. Restruo does not.
+    stopped.update(state="exited", status="Exited (0) 1 day ago")
+    stopped["networkSettings"] = {"networks": {"paused_default": {"networkId": "n-stopped"}}}
+    stopped["hostConfig"] = {"networkMode": "paused_default"}
+    return server
+
+
+async def clean(server, **asked):
+    acts, client, _ = acting(server)
+    options = {"images": True, "all_images": False, "networks": True, "volumes": False, **asked}
+    return await acts.prune(client, 9, **options)
+
+
+@pytest.mark.asyncio
+async def test_a_clean_up_removes_leftover_images_and_unused_networks_on_every_host():
+    server = with_leftovers()
+    summary = await clean(server)
+    assert summary == {"ok": True, "spaceReclaimed": 3000, "images": 3, "networks": 1,
+                       "volumes": 0, "errors": []}
+    assert server.bodies == [("images/prune", {"dangling": True})] * 2
+    assert server.unused_images == {"env1": ["nginx:1.25"]} and server.unused_volumes == {"env1": ["old-data"]}
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_containers_network_is_kept_and_dockers_own_prune_is_never_used():
+    server = with_leftovers()
+    await clean(server)
+    assert [n["name"] for n in server.networks["env1"]] == [
+        "bridge", "whoami_default", "paused_default", "ingress"]
+    assert [a for a in server.actions if a[0] == "network"] == [("network", "n-gone", "delete")]
+    assert not [a for a in server.actions if a[0] in ("networks", "system")]
+
+
+@pytest.mark.asyncio
+async def test_every_unused_image_and_volumes_only_when_asked():
+    server = with_leftovers()
+    summary = await clean(server, all_images=True, volumes=True, networks=False)
+    assert summary["images"] == 4 and summary["volumes"] == 1 and summary["networks"] == 0
+    assert ("images/prune", {"dangling": False}) in server.bodies
+    assert not [a for a in server.actions if a[0] == "network"]
+    assert server.volumes["env1"] == ["db-data"], "the one in use is still there"
+
+
+@pytest.mark.asyncio
+async def test_volumes_are_pruned_with_every_other_kind_switched_off():
+    """Arcane's general prune also removes stopped containers when asked
+    to; it is only ever asked for volumes."""
+    server = with_leftovers()
+    await clean(server, images=False, networks=False, volumes=True)
+    asked = [body for what, body in server.bodies if what == "system/prune"]
+    assert asked and all(body == {
+        "volumes": {"mode": "all"}, "containers": {"mode": "none"}, "images": {"mode": "none"},
+        "networks": {"mode": "none"}, "buildCache": {"mode": "none"}} for body in asked)
+
+
+@pytest.mark.asyncio
+async def test_one_host_failing_does_not_stop_the_others_and_is_named():
+    server = with_leftovers()
+    server.failing["/agents/env1/images"] = (500, "disk on fire")
+    server.networks["env1"][3]["stuck"] = True
+    server.add_environment("env3", "docker-off", connected=False, status="offline")
+    summary = await clean(server)
+    assert summary["ok"] is False and summary["images"] == 1
+    assert any("disk on fire" in e for e in summary["errors"])
+    assert any("leftover_default" in e and "active endpoints" in e for e in summary["errors"])
+    assert any(e.startswith("docker-off: its agent is not connected") for e in summary["errors"])
+    assert not [a for a in server.actions if a[1] == "env3"]
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_removed_when_the_containers_cannot_be_listed():
+    """Without them, every network looks unused."""
+    server = with_leftovers()
+    server.failing["/agents/env1/containers"] = (502, "agent busy")
+    summary = await clean(server, images=False)
+    assert summary["networks"] == 0 and any("agent busy" in e for e in summary["errors"])
+    assert not [a for a in server.actions if a[0] == "network"]
+
+
+@pytest.mark.asyncio
+async def test_no_clean_up_while_something_deploys_on_the_instance():
+    from app.errors import Busy
+    from app.operations import stack_key
+    server = with_leftovers()
+    acts, client, _ = acting(server)
+    acts.ops.in_flight.add(stack_key(9, "env1", "p1"))
+    with pytest.raises(Busy):
+        await acts.prune(client, 9, images=True, all_images=False, networks=True, volumes=False)
+    assert server.actions == []
+
+
+@pytest.mark.asyncio
+async def test_volumes_removed_are_counted_even_when_arcanes_listing_lags():
+    server = with_leftovers()
+    handle, stale = server._handle, {"left": 1}
+
+    def lagging(request):
+        # The first listing after the prune still shows what was just removed.
+        if request.method == "GET" and request.url.path.endswith("/volumes") \
+                and not server.unused_volumes.get("env1") and stale["left"]:
+            stale["left"] -= 1
+            server.volumes["env1"].append("old-data")
+            try:
+                return handle(request)
+            finally:
+                server.volumes["env1"].remove("old-data")
+        return handle(request)
+    server._handle = lagging
+    summary = await clean(server, images=False, networks=False, volumes=True)
+    assert summary["volumes"] == 1

@@ -28,7 +28,12 @@ from . import status, timing
 from .errors import ArcaneError, describe
 from .health import container_is_down, is_stopped
 from .ownership import PROJECT_LABEL, SWARM_STACK_LABEL, WORKING_DIR_LABEL
-from .portainer import container_name, is_restruo_image, normalize_container
+from .portainer import (
+    container_name,
+    is_restruo_image,
+    networks_safe_to_remove,
+    normalize_container,
+)
 
 logger = logging.getLogger("restruo.arcane")
 
@@ -38,6 +43,10 @@ SUPPORTED_MAJOR = 3
 
 PAGE_SIZE = 100
 MAX_PAGES = 50
+
+# After a volume prune, Arcane's volume listing lags a couple of seconds.
+VOLUME_RECOUNTS = 3
+VOLUME_RECOUNT_SECONDS = 2.0
 
 # Ids go into URLs and into the page. Arcane's are short opaque strings
 # ("0" for the manager's own host); anything else is not acted on.
@@ -246,9 +255,10 @@ class ArcaneClient:
 
     # --- changing things -------------------------------------------------------
 
-    async def _post(self, path: str, params: dict | None = None) -> dict:
+    async def _post(self, path: str, params: dict | None = None, *,
+                    body: dict | None = None, method: str = "POST") -> dict:
         """An action Arcane answers when it is done: {"data": …, "success"}."""
-        response = await self._acting.post(f"/api{path}", params=params)
+        response = await self._acting.request(method, f"/api{path}", params=params, json=body)
         if response.is_error:
             raise self._problem(response)
         try:
@@ -320,6 +330,99 @@ class ArcaneClient:
             "error": str(item.get("error") or ""),
             "applied": bool(item.get("updateApplied")),
         }
+
+    # --- cleaning up ---------------------------------------------------------------
+    #
+    # Named and shaped as PortainerClient's, so actions.prune_endpoints serves
+    # both: an environment here is what an endpoint is there.
+
+    async def prune_images(self, environment_id: str, all_unused: bool = False) -> dict:
+        """Remove dangling images — or, with all_unused, every image no
+        container uses."""
+        data = await self._post(f"/agents/{environment_id}/images/prune",
+                                body={"dangling": not all_unused})
+        return {"ImagesDeleted": data.get("imagesDeleted") or [],
+                "SpaceReclaimed": data.get("spaceReclaimed") or 0}
+
+    async def _volumes(self, environment_id: str) -> dict[str, bool]:
+        """Every volume's name, and whether a container uses it."""
+        return {str(v["name"]): bool(v.get("inUse"))
+                for v in await self._paged(f"/agents/{environment_id}/volumes") if v.get("name")}
+
+    async def prune_volumes(self, environment_id: str) -> dict:
+        """Remove every volume no container references — named ones included.
+        Destructive by nature; callers gate it behind explicit consent.
+
+        Arcane's volume prune removes anonymous volumes only, as Docker's
+        does by default. Its general prune takes a mode per kind of thing,
+        and "all" for volumes is the one that takes named ones too — so that
+        is used, with every other kind set to "none". It does not say which
+        volumes went, so they are counted from the listing before and after —
+        and the listing takes a moment to catch up with what was just done.
+        """
+        before = await self._volumes(environment_id)
+        unused = {name for name, in_use in before.items() if not in_use}
+        data = await self._post(f"/agents/{environment_id}/system/prune", body={
+            "volumes": {"mode": "all"},
+            "containers": {"mode": "none"}, "images": {"mode": "none"},
+            "networks": {"mode": "none"}, "buildCache": {"mode": "none"},
+        })
+        gone: list[str] = []
+        try:
+            for attempt in range(VOLUME_RECOUNTS):
+                gone = sorted(set(before) - set(await self._volumes(environment_id)))
+                if set(gone) >= unused:
+                    break
+                if attempt < VOLUME_RECOUNTS - 1:
+                    await asyncio.sleep(VOLUME_RECOUNT_SECONDS)
+        except Exception:
+            pass   # removed, but how many is not known
+        return {"VolumesDeleted": gone,
+                "SpaceReclaimed": data.get("volumeSpaceReclaimed") or 0}
+
+    async def _networks_and_their_users(self, environment_id: str) -> tuple[list[dict], list[dict]]:
+        """Every network and every container on the host, as the Docker API
+        shapes them, with just what says which container points at which
+        network."""
+        networks = [
+            {"Id": n.get("id"), "Name": n.get("name"), "Scope": n.get("scope") or "local"}
+            for n in await self._paged(f"/agents/{environment_id}/networks")
+            if not n.get("isDefault")
+        ]
+        users = []
+        for raw in await self._paged(f"/agents/{environment_id}/containers",
+                                     {"includeInternal": "true", "includeHidden": "true"}):
+            settings = raw.get("networkSettings") if isinstance(raw.get("networkSettings"), dict) else {}
+            attached = settings.get("networks") if isinstance(settings.get("networks"), dict) else {}
+            host = raw.get("hostConfig") if isinstance(raw.get("hostConfig"), dict) else {}
+            users.append({
+                "HostConfig": {"NetworkMode": host.get("networkMode")},
+                "NetworkSettings": {"Networks": {
+                    name: {"NetworkID": (ep or {}).get("networkId")}
+                    for name, ep in attached.items() if isinstance(ep, dict) or ep is None
+                }},
+            })
+        return networks, users
+
+    async def remove_unused_networks(self, environment_id: str) -> tuple[int, list[str]]:
+        """Remove networks no container refers to. Returns (removed, errors).
+
+        Not Arcane's network prune, which is Docker's: that deletes the
+        network of a container that is merely stopped, and the container can
+        then never start again. A network is kept here if any container,
+        running or not, still points at it — the rule portainer.py applies.
+        If the containers cannot be listed, nothing is removed.
+        """
+        networks, users = await self._networks_and_their_users(environment_id)
+        removed, errors = 0, []
+        for network in networks_safe_to_remove(networks, users):
+            try:
+                await self._post(f"/agents/{environment_id}/networks/{network['Id']}",
+                                 method="DELETE")
+                removed += 1
+            except Exception as exc:
+                errors.append(f"{network.get('Name')}: {describe(exc)}")
+        return removed, errors
 
     async def recheck_project(self, environment_id: str, project_id: str) -> None:
         """Have Arcane look at the project's images again, so what it says

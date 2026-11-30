@@ -216,11 +216,12 @@ async def update_stopped_stack(client: PortainerClient, stack: dict) -> dict:
 
 
 async def prune_endpoints(
-    client: PortainerClient, endpoints: list[dict], *,
+    client, endpoints: list[dict], *,
     images: bool, all_images: bool, networks: bool, volumes: bool,
 ) -> dict:
     """Remove unused Docker leftovers on each environment, carrying on past
-    one that fails. Every failure is in the summary's `errors`."""
+    one that fails. Every failure is in the summary's `errors`. `client` is a
+    PortainerClient or an ArcaneClient: both prune by the same three names."""
     summary = {
         "ok": True, "spaceReclaimed": 0,
         "images": 0, "networks": 0, "volumes": 0, "errors": [],

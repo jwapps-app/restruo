@@ -50,8 +50,23 @@ itself before calling it a success. The others answer
 `{"success", "data": {"message"}}`; a container update answers with what was done to it
 (`items[].status`, `error`, `updateApplied`).
 
-Nothing is created, edited, deleted or pruned through Arcane, and Arcane's own containers
-are not stopped or replaced through it.
+**Clean up** makes these, on every environment whose agent is connected:
+
+| Call | For |
+|------|-----|
+| `POST /agents/{id}/images/prune` with `{"dangling": true}` | Leftover images; `false` when every unused image was asked for |
+| `GET /agents/{id}/networks`, then `DELETE /agents/{id}/networks/{networkId}` | Networks no container points at, one by one |
+| `GET /agents/{id}/volumes`, `POST /agents/{id}/system/prune` | Unused volumes, only when asked for |
+
+Two of Arcane's own prunes are deliberately not used. `networks/prune` is Docker's, which
+removes the network of a container that is merely stopped, and that container can then
+never start; Restruo lists the networks and the containers and removes only what nothing
+points at. `volumes/prune` leaves named volumes behind, so the general `system/prune` is
+used instead with `volumes: {"mode": "all"}` and every other kind — containers, images,
+networks, build cache — set to `"none"`. It is never asked for anything but volumes.
+
+No project, container or file is created, edited or deleted through Arcane, and Arcane's
+own containers are not stopped or replaced through it.
 
 Arcane calls its environments *agents* in the API: the paths are `/agents/{id}/…`.
 There is no `/environments`.

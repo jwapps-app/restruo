@@ -82,7 +82,7 @@ def test_no_row_appears_twice_and_each_sits_under_its_owner(both):
 
     assert portainer["instance"]["kind"] == "portainer" and portainer["instance"]["canAct"] is True
     assert arcane["instance"] == {"id": aid, "name": "Arcane", "kind": "arcane",
-                                  "kindLabel": "Arcane", "canAct": True, "canPrune": False,
+                                  "kindLabel": "Arcane", "canAct": True, "canPrune": True,
                                   "version": "v3.2.1"}
     assert names(portainer) == ["dozzle", "komodo-core-1", "portainer_agent", "whoami-komodo-whoami-1"]
     assert names(arcane) == ["drafted", "whoami-arcane"]
@@ -149,11 +149,14 @@ def test_what_portainer_or_komodo_owns_is_refused_through_arcane_whatever_the_pa
     assert arcane.actions == []
 
 
-def test_cleaning_up_is_not_done_through_arcane(both):
+def test_cleaning_up_through_arcane_answers_as_it_does_through_portainer(both):
     client, pid, aid, portainer, arcane = both
+    arcane.dangling["env-sbx"] = ["sha256:old1", "sha256:old2"]
     r = client.post(f"/api/instances/{aid}/prune", auth=BASIC, json={})
-    assert r.status_code == 400 and "Arcane's own prune" in r.json()["detail"]
-    assert arcane.actions == []
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "spaceReclaimed": 2000, "images": 2, "networks": 0,
+                        "volumes": 0, "errors": []}
+    assert ("volumes", "env-sbx", "prune") not in arcane.actions, "only when asked for"
 
 
 def test_what_another_manager_owns_is_refused_through_portainer_whatever_the_page_sent(both):
