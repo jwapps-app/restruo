@@ -17,10 +17,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict
 
-from . import actions, auth, timing
+from . import auth, timing
 from .actions import Actions
+from .arcane_actions import ArcaneActions
 from .auth import SESSION_COOKIE, SESSION_TTL_SECONDS, LoginLimiter, SessionManager, require_auth
-from .backends import backend_for, client_for
+from .backends import backend_for, client_for, kind_of
 from .config import AppConfig, load_config
 from .consolidate import consolidate
 from .errors import Refused, describe
@@ -29,8 +30,7 @@ from .helper_runner import default_helper_image
 from .instances import ClientManager, InstanceRecord, InstanceStore, destination
 from .notifiers import EmailNotifier, UpdateEvent, build_notifiers, compose_body
 from .operations import Job, Operations
-from .ownership import Ownership
-from .portainer import PortainerClient
+from .ownership import ARCANE, PORTAINER, Ownership
 from .registry import RegistryClient
 from .updates import UpdateChecker
 
@@ -111,12 +111,16 @@ async def lifespan(app: FastAPI):
     )
     # What is running right now, and the jobs that outlived their request.
     app.state.ops = Operations()
-    app.state.actions = Actions(
-        app.state.ops,
-        app.state.checker,
-        helper_image=config.helper_image or default_helper_image(config.version),
-        owners=app.state.owners,
-    )
+    # What a button does, by the kind of manager it goes through.
+    app.state.actions = {
+        PORTAINER: Actions(
+            app.state.ops,
+            app.state.checker,
+            helper_image=config.helper_image or default_helper_image(config.version),
+            owners=app.state.owners,
+        ),
+        ARCANE: ArcaneActions(app.state.ops, app.state.checker, owners=app.state.owners),
+    }
     checker_task = None
     if config.updates.enabled:
         checker_task = asyncio.create_task(app.state.checker.run_periodic())
@@ -211,10 +215,8 @@ def _manager(request: Request) -> ClientManager:
     return request.app.state.manager
 
 
-def _get_client(request: Request, iid: int) -> PortainerClient:
-    """The client an action goes through. Every action here is a Portainer
-    one, so an instance of a kind Restruo only reads is refused: nothing is
-    changed through a manager until that has been built and tested for it."""
+def _get_client(request: Request, iid: int):
+    """The client an action goes through."""
     client = _manager(request).get(iid)
     if client is None:
         raise HTTPException(status_code=404, detail=f"No instance with id {iid}")
@@ -222,13 +224,16 @@ def _get_client(request: Request, iid: int) -> PortainerClient:
     if not backend.can_act:
         raise Refused(
             f"“{backend.name}” is an {backend.label} instance, which Restruo reads but "
-            f"does not act through yet. Make the change in {backend.label}."
+            f"does not act through. Make the change in {backend.label}."
         )
     return client
 
 
-def _actions(request: Request) -> Actions:
-    return request.app.state.actions
+def _actions(request: Request, client):
+    """What a button does, for this client's kind of manager: actions.py for
+    a Portainer, arcane_actions.py for an Arcane. Both answer to the same
+    names."""
+    return request.app.state.actions[kind_of(client)]
 
 
 def _audit(request: Request, what: str, *args) -> None:
@@ -423,65 +428,73 @@ async def list_all_stacks(request: Request):
 # --- actions --------------------------------------------------------------------
 
 
+# Ids arrive as text. Portainer's are numbers and Arcane's are not, and an
+# Arcane project is only unique on its host, so `endpointId` comes with every
+# row; each kind's actions make of them what they need.
+
+
 @app.post("/api/instances/{iid}/stacks/{sid}/update", dependencies=[Depends(require_auth)])
-async def update_stack(request: Request, iid: int, sid: int):
+async def update_stack(request: Request, iid: int, sid: str, endpointId: str | None = None):
     client = _get_client(request, iid)
-    stack = await actions.fetch_stack(client, sid)
-    _audit(request, "update stack %r on instance %d", actions.stack_name(stack), iid)
-    return _job_response(await _actions(request).update_stack(client, iid, stack))
+    acts = _actions(request, client)
+    stack = await acts.find_stack(client, sid, endpointId)
+    _audit(request, "update stack %r on instance %d", acts.label(stack), iid)
+    return _job_response(await acts.update_stack(client, iid, stack))
 
 
-async def _set_stack_state(request: Request, iid: int, sid: int, action: str):
+async def _set_stack_state(request: Request, iid: int, sid: str, endpoint_id, action: str):
     client = _get_client(request, iid)
-    stack = await actions.fetch_stack(client, sid)
-    _audit(request, "%s stack %r on instance %d", action, actions.stack_name(stack), iid)
+    acts = _actions(request, client)
+    stack = await acts.find_stack(client, sid, endpoint_id)
+    _audit(request, "%s stack %r on instance %d", action, acts.label(stack), iid)
     return _result_response(
-        await _actions(request).set_stack_state(client, iid, stack, running=action == "start")
+        await acts.set_stack_state(client, iid, stack, running=action == "start")
     )
 
 
 @app.post("/api/instances/{iid}/stacks/{sid}/start", dependencies=[Depends(require_auth)])
-async def start_stack(request: Request, iid: int, sid: int):
-    return await _set_stack_state(request, iid, sid, "start")
+async def start_stack(request: Request, iid: int, sid: str, endpointId: str | None = None):
+    return await _set_stack_state(request, iid, sid, endpointId, "start")
 
 
 @app.post("/api/instances/{iid}/stacks/{sid}/stop", dependencies=[Depends(require_auth)])
-async def stop_stack(request: Request, iid: int, sid: int):
-    return await _set_stack_state(request, iid, sid, "stop")
+async def stop_stack(request: Request, iid: int, sid: str, endpointId: str | None = None):
+    return await _set_stack_state(request, iid, sid, endpointId, "stop")
 
 
 @app.post("/api/instances/{iid}/containers/{cid}/update", dependencies=[Depends(require_auth)])
-async def update_container(request: Request, iid: int, cid: str, endpointId: int):
+async def update_container(request: Request, iid: int, cid: str, endpointId: str):
     """Repull + recreate a standalone container. `endpointId` is required:
     container ids are unique per host, and cloned hosts share them, so a
     bare id can name several containers on several machines."""
     client = _get_client(request, iid)
-    target = await actions.locate_container(client, cid, endpointId)
-    _audit(request, "update container %r (%s) on instance %d env %d",
+    acts = _actions(request, client)
+    target = await acts.find_container(client, cid, endpointId)
+    _audit(request, "update container %r (%s) on instance %d env %s",
            target.name, target.image, iid, endpointId)
-    return _job_response(await _actions(request).update_container(client, iid, target))
+    return _job_response(await acts.update_container(client, iid, target))
 
 
 async def _set_container_state(
-    request: Request, iid: int, cid: str, endpoint_id: int, action: str
+    request: Request, iid: int, cid: str, endpoint_id: str, action: str
 ):
     client = _get_client(request, iid)
-    target = await actions.locate_container(client, cid, endpoint_id)
-    _audit(request, "%s container %r on instance %d env %d",
+    acts = _actions(request, client)
+    target = await acts.find_container(client, cid, endpoint_id)
+    _audit(request, "%s container %r on instance %d env %s",
            action, target.name, iid, endpoint_id)
     return _result_response(
-        await _actions(request).set_container_state(
-            client, iid, target, running=action == "start")
+        await acts.set_container_state(client, iid, target, running=action == "start")
     )
 
 
 @app.post("/api/instances/{iid}/containers/{cid}/start", dependencies=[Depends(require_auth)])
-async def start_container(request: Request, iid: int, cid: str, endpointId: int):
+async def start_container(request: Request, iid: int, cid: str, endpointId: str):
     return await _set_container_state(request, iid, cid, endpointId, "start")
 
 
 @app.post("/api/instances/{iid}/containers/{cid}/stop", dependencies=[Depends(require_auth)])
-async def stop_container(request: Request, iid: int, cid: str, endpointId: int):
+async def stop_container(request: Request, iid: int, cid: str, endpointId: str):
     return await _set_container_state(request, iid, cid, endpointId, "stop")
 
 
@@ -507,7 +520,7 @@ async def prune_instance(request: Request, iid: int, body: PruneRequest):
     client = _get_client(request, iid)
     _audit(request, "prune instance %d (images=%s all=%s networks=%s volumes=%s)",
            iid, body.images, body.allImages, body.networks, body.volumes)
-    return await _actions(request).prune(
+    return await _actions(request, client).prune(
         client, iid, images=body.images, all_images=body.allImages,
         networks=body.networks, volumes=body.volumes,
     )

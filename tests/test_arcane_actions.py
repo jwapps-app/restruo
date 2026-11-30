@@ -1,0 +1,294 @@
+"""What Restruo does through an Arcane manager.
+
+Arcane answers a deploy with a stream that is HTTP 200 whatever happens, so
+most of what is tested here is the judging: what counts as worked, and what
+is said when it did not.
+"""
+import pytest
+
+from app import timing
+from app.arcane import is_arcane_image
+from app.arcane_actions import ArcaneActions
+from app.errors import ArcaneError, NotFound, Refused
+from app.operations import Operations
+from app.ownership import ARCANE, Ownership
+from tests.fakes import FakeArcaneServer
+
+ROOT = "/srv/arcane/projects"
+NEW = "sha256:" + "9" * 64
+
+
+class Checker:
+    def __init__(self):
+        self.marked = []
+
+    def mark_updated(self, iid, **what):
+        self.marked.append((iid, what))
+
+
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    monkeypatch.setattr(timing, "DEPLOY_POLL_SECONDS", 0)
+    monkeypatch.setattr(timing, "CONTAINER_POLL_SECONDS", 0)
+    monkeypatch.setattr(timing, "JOB_SYNC_WAIT_SECONDS", 5)
+
+
+def lab():
+    server = FakeArcaneServer()
+    server.add_environment("env1", "docker-sandbox", hostname="docker-sandbox")
+    server.add_project("env1", "p1", "whoami", path=f"{ROOT}/whoami", projectsRoot=ROOT,
+                       images=("traefik/whoami",))
+    server.add_container("env1", "whoami-whoami-1", "traefik/whoami", project="p1", id="a1" * 6)
+    server.add_project("env1", "p2", "drafted", path=f"{ROOT}/drafted", projectsRoot=ROOT,
+                       images=("nginx:latest",))
+    server.add_container("env1", "by-hand", "redis:7", id="c1" * 6)
+    server.add_container("env1", "dozzle", "amir20/dozzle", id="d1" * 6,
+                         working_dir="/data/compose/3", compose_project="dozzle")
+    return server
+
+
+def acting(server):
+    checker = Checker()
+    return ArcaneActions(Operations(), checker, Ownership()), server.client(), checker
+
+
+async def update(acts, client, sid="p1"):
+    job = await acts.update_stack(client, 9, await acts.find_stack(client, sid, "env1"))
+    assert job.done
+    return job.result
+
+
+# --- updating a project ---------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_project_with_a_newer_image_is_redeployed_and_checked_afterwards():
+    server = lab()
+    server.newer["traefik/whoami"] = NEW
+    acts, client, checker = acting(server)
+    result = await update(acts, client)
+    assert result["ok"] and result["name"] == "whoami"
+    assert result["message"] == "Redeployed 1 container, all running."
+    assert server.actions == [("project", "p1", "redeploy"), ("check", "p1", "")]
+    assert checker.marked == [(9, {"stack_id": "p1"})]
+
+
+@pytest.mark.asyncio
+async def test_nothing_newer_is_said_plainly_and_is_not_a_failure():
+    acts, client, checker = acting(lab())
+    result = await update(acts, client)
+    assert result["ok"] and "already on the newest image" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_deploy_that_fails_mid_stream_is_a_failure_with_arcanes_reason():
+    """The HTTP status is 200 and the first lines look fine."""
+    server = lab()
+    server.deploy_errors["p1"] = "pull access denied for traefik/whoami"
+    acts, client, checker = acting(server)
+    result = await update(acts, client)
+    assert result["ok"] is False and "pull access denied" in result["message"]
+    assert checker.marked == []
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_just_stops_is_not_called_done():
+    server = lab()
+    server.cut_streams = True
+    acts, client, checker = acting(server)
+    result = await update(acts, client)
+    assert result["ok"] is False and "ended before it said the work was done" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_done_is_not_believed_when_the_new_container_is_not_running():
+    server = lab()
+    server.newer["traefik/whoami"] = NEW
+    server.after_deploy = lambda project, containers: [
+        c.update(state="exited", status="Exited (1) 1 second ago") for c in containers]
+    acts, client, checker = acting(server)
+    result = await update(acts, client)
+    assert result["ok"] is False
+    assert "Redeployed, but not working: whoami-whoami-1" in result["message"]
+    assert checker.marked == []
+
+
+@pytest.mark.asyncio
+async def test_a_project_that_is_not_running_is_pulled_and_left_alone():
+    server = lab()
+    acts, client, checker = acting(server)
+    result = await update(acts, client, "p2")
+    assert result["ok"] and "stays that way" in result["message"]
+    assert server.actions[0] == ("project", "p2", "pull")
+    assert not [c for c in server.containers["env1"] if "drafted" in c["names"][0]]
+
+
+# --- starting and stopping ------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_stop_is_down_and_start_is_up():
+    server = lab()
+    acts, client, _ = acting(server)
+    target = await acts.find_stack(client, "p1", "env1")
+    assert (await acts.set_stack_state(client, 9, target, running=False))["message"] == "Stopped."
+    assert not (await acts.find_stack(client, "p1", "env1")).containers
+    target = await acts.find_stack(client, "p1", "env1")
+    assert (await acts.set_stack_state(client, 9, target, running=True))["message"] == "Started."
+    assert (await acts.find_stack(client, "p1", "env1")).running
+    assert [a[2] for a in server.actions] == ["down", "up"]
+
+
+@pytest.mark.asyncio
+async def test_a_container_nobody_manages_is_started_stopped_and_updated():
+    server = lab()
+    server.newer["redis:7"] = NEW
+    acts, client, checker = acting(server)
+    target = await acts.find_container(client, "c1" * 6, "env1")
+    assert (await acts.set_container_state(client, 9, target, running=False))["ok"]
+    assert (await acts.set_container_state(client, 9, target, running=True))["ok"]
+    job = await acts.update_container(client, 9, target)
+    assert job.result["ok"] and job.result["message"] == "Repulled and recreated by Arcane — running."
+    assert [a[2] for a in server.actions] == ["stop", "start", "update"]
+    assert checker.marked == [(9, {"container_id": "c1" * 6, "endpoint_id": "env1"})]
+
+
+@pytest.mark.asyncio
+async def test_a_container_arcane_would_not_update_says_why():
+    server = lab()
+    acts, client, checker = acting(server)
+    target = await acts.find_container(client, "c1" * 6, "env1")
+    job = await acts.update_container(client, 9, target)
+    assert job.result["ok"] and "already on the newest image" in job.result["message"]
+
+    async def refused(env, cid):
+        return {"status": "failed", "error": "registry said no", "applied": False}
+    client.update_container = refused
+    job = await acts.update_container(client, 9, target)
+    assert job.result["ok"] is False and "registry said no" in job.result["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_replaced_container_that_does_not_stay_up_is_a_failure():
+    server = lab()
+    server.newer["redis:7"] = NEW
+    acts, client, checker = acting(server)
+    target = await acts.find_container(client, "c1" * 6, "env1")
+    replace = server._replace
+
+    def and_crash(env_id, container):
+        fresh = replace(env_id, container)
+        fresh.update(state="exited", status="Exited (1) 1 second ago")
+        return fresh
+    server._replace = and_crash
+    job = await acts.update_container(client, 9, target)
+    assert job.result["ok"] is False and "not running (Exited (1)" in job.result["message"]
+    assert checker.marked == []
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_container_is_replaced_and_not_started():
+    server = lab()
+    server.newer["redis:7"] = NEW
+    server.containers["env1"][1].update(state="exited", status="Exited (0) 1 hour ago")
+    acts, client, _ = acting(server)
+    target = await acts.find_container(client, "c1" * 6, "env1")
+    assert target.stopped
+    job = await acts.update_container(client, 9, target)
+    assert job.result["ok"] and "has not been started" in job.result["message"]
+
+
+# --- what is refused ---------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_another_managers_container_is_not_touched_through_arcane():
+    server = lab()
+    acts, client, _ = acting(server)
+    target = await acts.find_container(client, "d1" * 6, "env1")
+    for call in (acts.update_container(client, 9, target),
+                 acts.set_container_state(client, 9, target, running=False)):
+        with pytest.raises(Refused) as refusal:
+            await call
+        assert "only Portainer may change it" in refusal.value.detail
+    assert server.actions == []
+
+
+@pytest.mark.asyncio
+async def test_a_project_arcane_only_discovered_under_another_managers_directory_is_refused():
+    server = lab()
+    server.add_project("env1", "p9", "dozzle", path="/data/compose/3", images=("amir20/dozzle",))
+    acts, client, _ = acting(server)
+    with pytest.raises(Refused) as refusal:
+        await acts.find_stack(client, "p9", "env1")
+    assert "only Portainer may change it" in refusal.value.detail
+
+
+@pytest.mark.parametrize("image", ["ghcr.io/getarcaneapp/manager:v3", "ghcr.io/getarcaneapp/agent:v3"])
+@pytest.mark.asyncio
+async def test_arcane_is_not_stopped_or_replaced_through_itself(image):
+    server = lab()
+    server.add_project("env1", "p5", "arcane", path=f"{ROOT}/arcane", projectsRoot=ROOT,
+                       images=(image,))
+    server.add_container("env1", "arcane", image, project="p5", id="e1" * 6)
+    server.add_container("env1", "arcane-agent", image, id="e2" * 6)
+    acts, client, _ = acting(server)
+    project = await acts.find_stack(client, "p5", "env1")
+    container = await acts.find_container(client, "e2" * 6, "env1")
+    for call in (acts.update_stack(client, 9, project),
+                 acts.set_stack_state(client, 9, project, running=False),
+                 acts.update_container(client, 9, container),
+                 acts.set_container_state(client, 9, container, running=False)):
+        with pytest.raises(Refused):
+            await call
+    assert server.actions == []
+
+
+@pytest.mark.asyncio
+async def test_what_cannot_be_found_or_placed_is_said():
+    acts, client, _ = acting(lab())
+    with pytest.raises(NotFound):
+        await acts.find_stack(client, "nope", "env1")
+    with pytest.raises(NotFound):
+        await acts.find_container(client, "ab" * 6, "env1")
+    for missing in (None, "", "../x"):
+        with pytest.raises(Refused):
+            await acts.find_stack(client, "p1", missing)
+
+
+@pytest.mark.asyncio
+async def test_the_same_project_is_not_acted_on_twice_at_once():
+    from app.errors import Busy
+    from app.operations import stack_key
+    acts, client, _ = acting(lab())
+    target = await acts.find_stack(client, "p1", "env1")
+    acts.ops.in_flight.add(stack_key(9, "env1", "p1"))
+    with pytest.raises(Busy):
+        await acts.update_stack(client, 9, target)
+    with pytest.raises(Busy):
+        await acts.set_stack_state(client, 9, target, running=False)
+
+
+# --- the client --------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_an_action_arcane_refuses_carries_its_words():
+    client = lab().client()
+    with pytest.raises(ArcaneError) as error:
+        await client.project_action("env1", "nope", "down")
+    assert "project not found" in error.value.message
+    with pytest.raises(ArcaneError) as error:
+        await client.deploy("env1", "nope", "up")
+    assert error.value.message == "project not found"
+
+
+@pytest.mark.asyncio
+async def test_the_learned_directory_is_what_makes_a_project_arcanes():
+    acts, client, _ = acting(lab())
+    await acts.find_stack(client, "p1", "env1")
+    assert ROOT in acts.owners.paths()[ARCANE]
+
+
+@pytest.mark.parametrize("image,own", [
+    ("ghcr.io/getarcaneapp/manager:v3", True), ("ghcr.io/getarcaneapp/agent@sha256:ab", True),
+    ("ghcr.io/ofkm/arcane:latest", True), ("getarcaneapp/arcane-headless", True),
+    ("traefik/whoami", False), ("someone/arcane-tools:1", False), ("", False)])
+def test_which_images_are_arcane_itself(image, own):
+    assert is_arcane_image(image) is own

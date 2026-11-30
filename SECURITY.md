@@ -31,10 +31,11 @@ internet, and it can redeploy every stack on every machine you connect to it.
 - **Scope the Portainer credential.** It has the full power of the account it belongs to.
   Prefer an API token over a password, and a least-privileged user if your Portainer
   edition supports RBAC.
-- **Give Arcane a read-only key.** Restruo only reads Arcane, so it needs nothing more.
-  Arcane's project listing includes each compose file and its `.env`; Restruo discards
-  them as they arrive and keeps image names and state only
-  ([what it reads](docs/arcane-api.md)).
+- **Scope the Arcane key to what you use.** A key that may only view is enough to see
+  everything; the Update, Start and Stop buttons need one that may deploy projects and
+  manage containers. It never needs to be an admin key. Arcane's project listing includes
+  each compose file and its `.env`; Restruo discards them as they arrive and keeps image
+  names and state only ([what it asks of Arcane](docs/arcane-api.md)).
 - `verify_tls: false` disables certificate verification for that instance. It exists
   because self-signed certs are common in home labs — prefer real certificates.
 

@@ -1,10 +1,14 @@
-"""The things Restruo does to a stack or a container.
+"""The things Restruo does to a stack or a container, through Portainer.
 
 Each action checks what must be checked first, takes the target in
 Operations so nothing collides with it, does the work through one Portainer
 client, and answers with the result shape from operations.Timed. A refusal is
 raised as errors.Refused (or a subclass) with words for the person who asked.
 Nothing here knows about HTTP requests.
+
+arcane_actions.py is the same for an Arcane manager. The routes ask either
+one the same things: find_stack / find_container for the target, label() for
+its name, then update_*, set_*_state or prune.
 """
 
 import asyncio
@@ -261,6 +265,30 @@ class Actions:
         self.checker = checker
         self.helper_image = helper_image
         self.owners = owners or ownership.Ownership()
+
+    # --- finding the target, from what a URL carries --------------------------------
+
+    @staticmethod
+    def _number(value, what: str) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise NotFound(f"No {what} “{value}” on this instance")
+
+    async def find_stack(self, client: PortainerClient, sid, endpoint_id=None) -> dict:
+        """Portainer numbers its stacks across the whole instance, so the
+        environment is not needed to find one."""
+        return await fetch_stack(client, self._number(sid, "stack"))
+
+    async def find_container(self, client: PortainerClient, cid: str, endpoint_id) -> ContainerTarget:
+        if endpoint_id is None:
+            raise Refused("Which environment the container is in was not said — "
+                          "reload the page and try again.")
+        return await locate_container(client, cid, self._number(endpoint_id, "environment"))
+
+    @staticmethod
+    def label(target) -> str:
+        return target.name if isinstance(target, ContainerTarget) else stack_name(target)
 
     def _refuse_anothers(self, target: ContainerTarget) -> None:
         """A container another manager deployed is that manager's to change.

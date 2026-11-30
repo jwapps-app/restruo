@@ -247,7 +247,7 @@ async def test_update_results_come_from_arcanes_watcher_not_a_second_check():
 @pytest.mark.asyncio
 async def test_probe_says_what_it_reached_and_warns_about_another_major_version():
     backend = backend_for(lab().client())
-    assert isinstance(backend, ArcaneBackend) and backend.can_act is False
+    assert isinstance(backend, ArcaneBackend) and backend.can_act and not backend.can_prune
     assert await backend.probe() == {"ok": True, "error": None, "endpoints": 2,
                                      "version": "v3.2.1", "warning": None}
     newer = FakeArcaneServer(version="v4.0.0")
@@ -270,5 +270,5 @@ async def test_an_unreachable_arcane_is_a_section_that_says_so():
     section = await backend_for(server.client()).view(9)
     assert section["reachable"] is False and "starting up" in section["error"]
     assert section["instance"] == {"id": 9, "name": "Arcane", "kind": "arcane",
-                                   "kindLabel": "Arcane", "canAct": False}
+                                   "kindLabel": "Arcane", "canAct": True, "canPrune": False}
     assert section["stacks"] == [] and section["containers"] == []

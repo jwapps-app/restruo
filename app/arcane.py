@@ -2,7 +2,8 @@
 
 Arcane (getarcane.app) keeps compose projects the way Portainer keeps stacks.
 One manager fronts many hosts: each is an "environment", reached through an
-agent that dials out to the manager. Everything here is read-only.
+agent that dials out to the manager. This module is the client and the
+reading of it; what Restruo does through Arcane is in arcane_actions.py.
 
 The contract is Arcane's own OpenAPI document, kept in
 docs/arcane-openapi-v3.2.1.json; docs/arcane-api.md lists the calls made
@@ -15,6 +16,7 @@ the passwords are — and none of that is kept, logged or passed on.
 """
 
 import asyncio
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -26,7 +28,7 @@ from . import status, timing
 from .errors import ArcaneError, describe
 from .health import container_is_down, is_stopped
 from .ownership import PROJECT_LABEL, SWARM_STACK_LABEL, WORKING_DIR_LABEL
-from .portainer import container_name, normalize_container
+from .portainer import container_name, is_restruo_image, normalize_container
 
 logger = logging.getLogger("restruo.arcane")
 
@@ -50,6 +52,15 @@ _KEPT_LABELS = (WORKING_DIR_LABEL, PROJECT_LABEL, SWARM_STACK_LABEL,
 
 _UPDATE_FIELDS = ("hasUpdate", "error", "currentDigest", "latestDigest",
                   "currentVersion", "latestVersion", "updateType", "checkTime")
+
+
+# Arcane's own containers. Stopping or replacing one through Arcane takes
+# away the thing carrying the command, the way Portainer's agent does.
+_OWN_IMAGE_RE = re.compile(r"(^|/)(getarcaneapp|ofkm)/(arcane|manager|agent)[a-z-]*([:@]|$)")
+
+
+def is_arcane_image(image: str) -> bool:
+    return bool(_OWN_IMAGE_RE.search((image or "").lower()))
 
 
 def _well_formed_id(value) -> bool:
@@ -96,11 +107,13 @@ def _project(raw: dict) -> dict | None:
         "discovered": bool(raw.get("isDiscovered")),
         "git": bool(raw.get("gitRepositoryURL")),
         "updatedAt": raw.get("updatedAt") or raw.get("createdAt"),
-        # What it would run: the image of each service in its compose file.
+        # What it would run: the image of each service in its compose file,
+        # or the images Arcane's watcher lists for it when the listing leaves
+        # the services out.
         "declared": [
             str(s["image"]) for s in (raw.get("services") or [])
             if isinstance(s, dict) and s.get("image")
-        ],
+        ] or [str(ref) for ref in (updates.get("imageRefs") or []) if isinstance(ref, str) and ref],
         # What Arcane sees running for it.
         "runtime": [
             {"containerId": str(s.get("containerId") or ""), "image": str(s.get("image") or "")}
@@ -112,30 +125,34 @@ def _project(raw: dict) -> dict | None:
 
 class ArcaneClient:
     """Async client for one Arcane manager, authenticated with an API key
-    (System → API Keys in Arcane). A read-only key is all it needs."""
+    (System → API Keys in Arcane). Reading needs only permission to view;
+    updating, starting and stopping need the key to allow those."""
 
     kind = "arcane"
 
     def __init__(self, instance, transport: httpx.AsyncBaseTransport | None = None):
         self.instance = instance
         self._injected_transport = transport
-        self._client = self._new_client()
+        self._client = self._new_client(timing.READ_TIMEOUT)
+        # Actions get a pool of their own: a deploy streams for as long as it
+        # pulls, and must not be cut off when a failed poll resets the other.
+        self._acting = self._new_client(timing.REDEPLOY_TIMEOUT)
 
-    def _new_client(self) -> httpx.AsyncClient:
+    def _new_client(self, read_timeout: float) -> httpx.AsyncClient:
         transport = self._injected_transport
         if transport is None:
             transport = httpx.AsyncHTTPTransport(verify=self.instance.verify_tls)
         return httpx.AsyncClient(
             base_url=self.instance.base_url,
             headers={"X-API-Key": self.instance.api_key or ""},
-            timeout=httpx.Timeout(timing.READ_TIMEOUT, connect=timing.CONNECT_TIMEOUT),
+            timeout=httpx.Timeout(read_timeout, connect=timing.CONNECT_TIMEOUT),
             transport=transport,
         )
 
     async def reconnect(self) -> None:
-        """Start the next poll from a clean connection pool. Nothing long
-        runs on this client, so the old pool can go at once."""
-        old, self._client = self._client, self._new_client()
+        """Start the next poll from a clean connection pool. Only reads run
+        on it, so the old pool can go at once."""
+        old, self._client = self._client, self._new_client(timing.READ_TIMEOUT)
         try:
             await old.aclose()
         except Exception:
@@ -143,17 +160,22 @@ class ArcaneClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+        await self._acting.aclose()
+
+    @staticmethod
+    def _problem(response: httpx.Response) -> ArcaneError:
+        # Arcane answers errors as RFC 7807 problems: title, status, detail.
+        try:
+            body = response.json()
+            message = body.get("detail") or body.get("title") or response.text
+        except (ValueError, AttributeError):
+            message = response.text
+        return ArcaneError(response.status_code, str(message).strip() or "no reason given")
 
     async def _get(self, path: str, params: dict | None = None) -> dict:
         response = await self._client.get(f"/api{path}", params=params)
         if response.is_error:
-            # Arcane answers errors as RFC 7807 problems: title, status, detail.
-            try:
-                body = response.json()
-                message = body.get("detail") or body.get("title") or response.text
-            except ValueError:
-                message = response.text
-            raise ArcaneError(response.status_code, str(message).strip() or "no reason given")
+            raise self._problem(response)
         body = response.json()
         if not isinstance(body, dict):
             raise ArcaneError(response.status_code, f"unexpected answer from {path}")
@@ -220,6 +242,89 @@ class ArcaneClient:
         body = await self._get(f"/agents/{environment_id}/system/docker/info")
         info = body.get("data") if isinstance(body.get("data"), dict) else body
         return str(info.get("Name") or "")
+
+
+    # --- changing things -------------------------------------------------------
+
+    async def _post(self, path: str, params: dict | None = None) -> dict:
+        """An action Arcane answers when it is done: {"data": …, "success"}."""
+        response = await self._acting.post(f"/api{path}", params=params)
+        if response.is_error:
+            raise self._problem(response)
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise ArcaneError(response.status_code, f"unexpected answer from {path}")
+        if body.get("success") is False:
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            raise ArcaneError(response.status_code, str(data.get("message") or "Arcane said it failed"))
+        return body.get("data") if isinstance(body.get("data"), dict) else {}
+
+    async def project_action(self, environment_id: str, project_id: str, action: str) -> str:
+        """`down` (compose down: the containers are removed) or `restart`."""
+        data = await self._post(f"/agents/{environment_id}/projects/{project_id}",
+                                {"action": action})
+        return str(data.get("message") or "")
+
+    async def deploy(self, environment_id: str, project_id: str, action: str) -> list[str]:
+        """`up`, `redeploy` (pull, then up) or `pull`. Arcane streams compose's
+        progress as lines of JSON and ends with {"done": true}; a failure is
+        a line with "error" in it — the HTTP status is 200 either way, so the
+        stream is what says how it went. Returns what compose printed."""
+        log: list[str] = []
+        finished = False
+        async with self._acting.stream(
+            "POST", f"/api/agents/{environment_id}/projects/{project_id}/deploy",
+            params={"action": action}, json={},
+        ) as response:
+            if response.is_error:
+                await response.aread()
+                raise self._problem(response)
+            async for line in response.aiter_lines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("error"):
+                    error = event["error"]
+                    if isinstance(error, dict):
+                        error = error.get("message") or error
+                    raise ArcaneError(response.status_code, str(error).strip())
+                if isinstance(event.get("log"), str) and event["log"].strip():
+                    log.append(event["log"].strip())
+                if event.get("done"):
+                    finished = True
+        if not finished:
+            raise ArcaneError(502, "Arcane's answer ended before it said the work was done")
+        return log
+
+    async def container_action(self, environment_id: str, container_id: str, action: str) -> str:
+        """`start`, `stop` or `restart`."""
+        data = await self._post(f"/agents/{environment_id}/containers/{container_id}",
+                                {"action": action})
+        return str(data.get("message") or "")
+
+    async def update_container(self, environment_id: str, container_id: str) -> dict:
+        """Pull the container's image and replace it if that brought a new
+        one. Answers with what Arcane did: {"status", "error", "applied"}."""
+        data = await self._post(f"/agents/{environment_id}/containers/{container_id}/update")
+        items = [i for i in (data.get("items") or []) if isinstance(i, dict)]
+        item = next((i for i in items if i.get("resourceId") == container_id), None) \
+            or (items[0] if items else {})
+        return {
+            "status": str(item.get("status") or ""),
+            "error": str(item.get("error") or ""),
+            "applied": bool(item.get("updateApplied")),
+        }
+
+    async def recheck_project(self, environment_id: str, project_id: str) -> None:
+        """Have Arcane look at the project's images again, so what it says
+        about updates is from after a redeploy and not before."""
+        await self._post(f"/agents/{environment_id}/updater/projects/{project_id}/check")
 
 
 def major_version(version: str) -> int | None:
@@ -355,6 +460,24 @@ def _project_images(entry: ProjectEntry) -> list[str]:
     return list(dict.fromkeys(images))
 
 
+OWN_UPDATE_REASON = ("This is Arcane itself. Replacing it through its own API would stop "
+                     "the container carrying the command — upgrade it from Arcane.")
+OWN_STOP_REASON = ("Can't be stopped from here — it is Arcane, or Restruo itself, and "
+                   "stopping it would cut off the connection needed to start it again.")
+
+
+def protections(images: list[str]) -> dict:
+    """What must not be done to something running these images through
+    Arcane, as the flags every row carries (see dashboard.py). The actions
+    refuse the same things on their own account."""
+    own = any(is_arcane_image(i) for i in images)
+    itself = any(is_restruo_image(i) for i in images)
+    flags = {"selfCritical": own or itself, "updateProtected": own, "isSelf": itself}
+    if own:
+        flags["protectedReason"] = OWN_UPDATE_REASON
+    return flags
+
+
 def project_row(entry: ProjectEntry, inventory: ArcaneInventory) -> dict:
     project, own = entry.project, entry.containers
     # A project is a directory with a compose file in it; saving one starts
@@ -379,9 +502,7 @@ def project_row(entry: ProjectEntry, inventory: ArcaneInventory) -> dict:
         "deployed": deployed,
         "stopped": stopped,
         "running": deployed and not stopped,
-        "selfCritical": False,
-        "updateProtected": False,
-        "isSelf": False,
+        **protections([c["Image"] for c in own]),
         "_host": inventory.hosts.get(entry.environment_id, ""),
         "_members": [c["Id"] for c in own],
         "_dir": project["path"],
@@ -395,8 +516,7 @@ def container_row(environment_id: str, container: dict, inventory: ArcaneInvento
         stopped=is_stopped(container),
         running=container["State"].lower() == "running",
         helper="",
-        selfCritical=False,
-        isSelf=False,
+        **protections([container["Image"]]),
         _host=inventory.hosts.get(environment_id, ""),
         _labels=container["Labels"],
     )

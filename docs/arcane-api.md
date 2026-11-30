@@ -7,13 +7,14 @@ this file as [`arcane-openapi-v3.2.1.json`](arcane-openapi-v3.2.1.json) (from
 `GET /api/openapi.json` on a v3.2.1 manager; the `servers` address in it was replaced
 with a placeholder, nothing else).
 
-Restruo sends **only `GET` requests** to Arcane. It starts, stops, deploys and deletes
-nothing there.
-
 ## Calls
 
 All paths are under `/api`. Every call but the first sends the key in an `X-API-Key`
 header.
+
+### Reading
+
+These are all a dashboard or an update check makes; they are `GET`s and change nothing.
 
 | Call | Used for |
 |------|----------|
@@ -26,6 +27,31 @@ header.
 Lists are paged (`start`, `limit`); Restruo asks for 100 at a time and follows
 `pagination.hasNextPage`. Errors arrive as `application/problem+json`
 (`title`, `status`, `detail`) and are shown as Arcane worded them.
+
+### Acting
+
+Made only when a button is pressed, and only on what Arcane owns or nobody does.
+
+| Call | Button |
+|------|--------|
+| `POST /agents/{id}/projects/{projectId}/deploy?action=redeploy` | **Update** on a running project: pull, then up |
+| `POST /agents/{id}/projects/{projectId}/deploy?action=pull` | **Update** on a project that is not running: pull, and nothing else |
+| `POST /agents/{id}/projects/{projectId}/deploy?action=up` | **Start** on a project |
+| `POST /agents/{id}/projects/{projectId}?action=down` | **Stop** on a project |
+| `POST /agents/{id}/updater/projects/{projectId}/check` | After an update, so Arcane's finding about the project is current |
+| `POST /agents/{id}/containers/{containerId}/update` | **Update** on a container in no project |
+| `POST /agents/{id}/containers/{containerId}?action=start` / `stop` | **Start** / **Stop** on one |
+
+The `deploy` calls answer `200` with a stream (`application/x-json-stream`) whatever
+happens: one JSON object per line — `{"log": "…"}` for compose's output, `{"error": "…"}`
+when it fails, and `{"done": true}` last. Restruo reads the stream for the outcome, treats
+one that ends without `done` as a failure, and then looks at the project's containers
+itself before calling it a success. The others answer
+`{"success", "data": {"message"}}`; a container update answers with what was done to it
+(`items[].status`, `error`, `updateApplied`).
+
+Nothing is created, edited, deleted or pruned through Arcane, and Arcane's own containers
+are not stopped or replaced through it.
 
 Arcane calls its environments *agents* in the API: the paths are `/agents/{id}/…`.
 There is no `/environments`.
@@ -41,7 +67,7 @@ rather than asked.
 **Project** — `id`, `name`, `path`, `projectsRoot`, `status`, `isDiscovered`,
 `gitRepositoryURL`, `updatedAt`; from `services[]` only `image`; from
 `runtimeServices[]` only `containerId` and `image`; from `updateInfo` only
-`updateInfoByRef`.
+`updateInfoByRef` and `imageRefs`.
 
 A project listing also carries `composeContent`, `envContent`, `overrideContent`,
 `includeFiles` and each service's `environment` — the compose file and its secrets.

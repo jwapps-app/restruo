@@ -121,6 +121,16 @@ class FakeArcaneServer:
         self.failing: dict[str, tuple[int, str]] = {}   # path prefix -> (status, detail)
         self.requests: list[str] = []
         self.methods: set[str] = set()
+        # Everything asked for that changes something: (what, id, action).
+        self.actions: list[tuple] = []
+        # image -> the image id a pull would now bring, when there is a newer one.
+        self.newer: dict[str, str] = {}
+        # project id -> what a deploy of it fails with, mid-stream.
+        self.deploy_errors: dict[str, str] = {}
+        # Called with (project, containers) after a deploy, to break something.
+        self.after_deploy = None
+        # A deploy stream that stops without saying it is done.
+        self.cut_streams = False
         self.page_sizes: list[int] = []
 
     def add_environment(self, env_id: str, name: str, *, hostname: str | None = None, **extra):
@@ -227,7 +237,95 @@ class FakeArcaneServer:
             if what == "system/docker/info":
                 return httpx.Response(200, json={"Name": self.docker_names.get(env_id, ""),
                                                  "ID": "engine"})
+            if request.method == "POST":
+                return self._act(env_id, parts[2:], request, problem)
         return problem(404, "Not Found", f"no route {path}")
+
+    # --- doing as Arcane does ---
+
+    def _project_containers(self, env_id: str, project: dict) -> list[dict]:
+        return [c for c in self.containers[env_id]
+                if c["labels"].get("com.docker.compose.project.working_dir") == project["path"]]
+
+    def _replace(self, env_id: str, container: dict) -> dict:
+        """What a recreate does: same name, new id, the newer image."""
+        fresh = dict(container, id=("f" + container["id"])[:len(container["id"])],
+                     imageId=self.newer.get(container["image"], container["imageId"]),
+                     state="running", status="Up 1 second")
+        self.containers[env_id][self.containers[env_id].index(container)] = fresh
+        return fresh
+
+    def _act(self, env_id, parts, request, problem):
+        import httpx
+        import json as jsonlib
+        action = request.url.params.get("action", "")
+        message = lambda text: httpx.Response(200, json={  # noqa: E731
+            "success": True, "data": {"message": text, "activityId": "act-1"}})
+        if parts[0] == "updater" and parts[-1] == "check":
+            self.actions.append(("check", parts[2], ""))
+            return httpx.Response(200, json={"success": True, "data": {}})
+        if parts[0] == "containers":
+            container = next((c for c in self.containers[env_id] if c["id"] == parts[1]), None)
+            if container is None:
+                return problem(404, "Not Found", f"No such container: {parts[1]}")
+            if parts[2:] == ["update"]:
+                self.actions.append(("container", container["id"], "update"))
+                changed = container["image"] in self.newer
+                if changed:
+                    self._replace(env_id, container)
+                return httpx.Response(200, json={"success": True, "data": {
+                    "success": True, "checked": 1, "updated": int(changed), "items": [{
+                        "resourceId": container["id"], "resourceType": "container",
+                        "status": "updated" if changed else "skipped",
+                        "error": "" if changed else "image digest unchanged after pull",
+                        "updateApplied": changed}]}})
+            self.actions.append(("container", container["id"], action))
+            running = action in ("start", "restart")
+            container.update(state="running" if running else "exited",
+                             status="Up 1 second" if running else "Exited (0) 1 second ago")
+            return message(f"Container {action}ed successfully")
+        if parts[0] == "projects":
+            project = next((p for p in self.projects[env_id] if p["id"] == parts[1]), None)
+            own = self._project_containers(env_id, project) if project else []
+            if parts[2:] == ["deploy"]:
+                self.actions.append(("project", parts[1], action))
+                lines = [{"type": "activity", "activityId": "act-1"}]
+                if project is None:
+                    lines.append({"error": "project not found"})
+                elif parts[1] in self.deploy_errors:
+                    lines.append({"log": "Pulling"})
+                    lines.append({"error": self.deploy_errors[parts[1]]})
+                else:
+                    if action in ("redeploy", "pull"):
+                        lines.append({"log": "Pulling from registry"})
+                    if action == "up" and not own:
+                        for n, service in enumerate(project["services"]):
+                            self.add_container(env_id, f"{project['name']}-s{n}-1", service["image"],
+                                               project=project["id"])
+                    elif action == "up":
+                        for c in own:
+                            c.update(state="running", status="Up 1 second")
+                    elif action == "redeploy":
+                        for c in own:
+                            if c["image"] in self.newer:
+                                self._replace(env_id, c)
+                    if self.after_deploy and action != "pull":
+                        self.after_deploy(project, self._project_containers(env_id, project))
+                    if not self.cut_streams:
+                        lines.append({"done": True})
+                return httpx.Response(
+                    200, content="\n".join(jsonlib.dumps(line) for line in lines) + "\n",
+                    headers={"content-type": "application/x-json-stream"})
+            if project is None:
+                return problem(400, "Bad Request", f"Failed to {action} project: project not found")
+            self.actions.append(("project", parts[1], action))
+            if action == "down":
+                for c in own:
+                    self.containers[env_id].remove(c)
+                project["runtimeServices"] = []
+                return message("Project brought down successfully")
+            return message(f"Project {action}ed successfully")
+        return problem(404, "Not Found", "no such action")
 
     def client(self, key: str | None = None, base_url: str = "http://arcane.test:3552"):
         from app.arcane import ArcaneClient

@@ -82,7 +82,8 @@ def test_no_row_appears_twice_and_each_sits_under_its_owner(both):
 
     assert portainer["instance"]["kind"] == "portainer" and portainer["instance"]["canAct"] is True
     assert arcane["instance"] == {"id": aid, "name": "Arcane", "kind": "arcane",
-                                  "kindLabel": "Arcane", "canAct": False, "version": "v3.2.1"}
+                                  "kindLabel": "Arcane", "canAct": True, "canPrune": False,
+                                  "version": "v3.2.1"}
     assert names(portainer) == ["dozzle", "komodo-core-1", "portainer_agent", "whoami-komodo-whoami-1"]
     assert names(arcane) == ["drafted", "whoami-arcane"]
 
@@ -106,20 +107,53 @@ def test_nothing_secret_from_arcane_reaches_the_page(both):
     assert "hunter2" not in client.get("/api/stacks", auth=BASIC).text
 
 
-def test_arcane_is_read_and_never_acted_through(both):
+def test_reading_arcane_changes_nothing_there(both):
     client, pid, aid, portainer, arcane = both
-    for path in (f"/api/instances/{aid}/containers/{'a0' * 6}/update?endpointId=1",
-                 f"/api/instances/{aid}/containers/{'a0' * 6}/stop?endpointId=1",
-                 f"/api/instances/{aid}/stacks/1/update",
-                 f"/api/instances/{aid}/stacks/1/stop"):
-        r = client.post(path, auth=BASIC)
-        assert r.status_code == 400, path
-        assert "does not act through yet" in r.json()["detail"], path
-    r = client.post(f"/api/instances/{aid}/prune", auth=BASIC, json={})
-    assert r.status_code == 400
     client.get("/api/stacks", auth=BASIC)
     client.post("/api/check-updates", auth=BASIC)
-    assert arcane.requests and arcane.methods == {"GET"}, "Arcane is only ever read"
+    client.get("/api/instances", auth=BASIC)
+    assert arcane.requests and arcane.methods == {"GET"} and arcane.actions == []
+
+
+def test_an_arcane_project_is_updated_and_stopped_through_arcane_and_never_portainer(both):
+    client, pid, aid, portainer, arcane = both
+    arcane.newer["traefik/whoami"] = "sha256:" + "9" * 64
+    where = f"/api/instances/{aid}/stacks/p-who"
+    r = client.post(f"{where}/update?endpointId=env-sbx", auth=BASIC)
+    assert r.status_code == 200 and r.json()["ok"], r.text
+    assert "Redeployed 1 container" in r.json()["message"]
+    r = client.post(f"{where}/stop?endpointId=env-sbx", auth=BASIC)
+    assert r.status_code == 200 and r.json()["message"] == "Stopped."
+    assert [a for a in arcane.actions if a[0] == "project"] == [
+        ("project", "p-who", "redeploy"), ("project", "p-who", "down")]
+    assert not [c for c in portainer.calls if c[0] in (
+        "update_stack", "set_stack_state", "recreate_container", "set_container_state")]
+
+    # Brought down, it is defined and not deployed — and can be started again.
+    arcane_section = client.get("/api/stacks", auth=BASIC).json()[1]
+    who = find(arcane_section, "whoami-arcane")
+    assert who["deployed"] is False and who["running"] is False and who["readOnly"] is False
+    r = client.post(f"{where}/start?endpointId=env-sbx", auth=BASIC)
+    assert r.status_code == 200 and r.json()["message"] == "Started."
+    assert find(client.get("/api/stacks", auth=BASIC).json()[1], "whoami-arcane")["running"] is True
+
+
+def test_what_portainer_or_komodo_owns_is_refused_through_arcane_whatever_the_page_sent(both):
+    client, pid, aid, portainer, arcane = both
+    for cid, owner in (("d0" * 6, "Portainer"), ("b0" * 6, "Komodo")):
+        for action in ("update", "stop", "start"):
+            r = client.post(f"/api/instances/{aid}/containers/{cid}/{action}?endpointId=env-sbx",
+                            auth=BASIC)
+            assert r.status_code == 400, (owner, action, r.text)
+            assert f"only {owner} may change it" in r.json()["detail"]
+    assert arcane.actions == []
+
+
+def test_cleaning_up_is_not_done_through_arcane(both):
+    client, pid, aid, portainer, arcane = both
+    r = client.post(f"/api/instances/{aid}/prune", auth=BASIC, json={})
+    assert r.status_code == 400 and "Arcane's own prune" in r.json()["detail"]
+    assert arcane.actions == []
 
 
 def test_what_another_manager_owns_is_refused_through_portainer_whatever_the_page_sent(both):

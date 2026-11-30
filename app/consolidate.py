@@ -28,9 +28,9 @@ import copy
 
 from .ownership import LABELS, PORTAINER, Ownership, may_act
 
-READ_ONLY_KINDS = {
-    "arcane": "Restruo reads Arcane and does not act through it yet — make the change in Arcane.",
-}
+# Kinds of manager Restruo reads and does not act through, with why. None
+# at present: this is where the next one starts out.
+READ_ONLY_KINDS: dict[str, str] = {}
 
 
 def _kind(section: dict) -> str:

@@ -30,8 +30,9 @@ class Backend(ABC):
     kind: str = ""
     label: str = ""
     # Whether Restruo starts, stops and updates through this kind of manager,
-    # or only reads it.
+    # or only reads it; and whether it prunes Docker leftovers through it.
     can_act: bool = False
+    can_prune: bool = False
 
     def __init__(self, client):
         self.client = client
@@ -41,8 +42,8 @@ class Backend(ABC):
         return self.client.instance.name
 
     def describe_instance(self, iid: int) -> dict:
-        return {"id": iid, "name": self.name, "kind": self.kind,
-                "kindLabel": self.label, "canAct": self.can_act}
+        return {"id": iid, "name": self.name, "kind": self.kind, "kindLabel": self.label,
+                "canAct": self.can_act, "canPrune": self.can_prune}
 
     def _section(self, iid: int) -> dict:
         return {"instance": self.describe_instance(iid), "stacks": [], "containers": [],
@@ -67,6 +68,7 @@ class PortainerBackend(Backend):
     kind = ownership.PORTAINER
     label = "Portainer"
     can_act = True
+    can_prune = True
 
     async def probe(self) -> dict:
         try:
@@ -89,7 +91,7 @@ class PortainerBackend(Backend):
 class ArcaneBackend(Backend):
     kind = ownership.ARCANE
     label = "Arcane"
-    can_act = False
+    can_act = True
 
     def _describe(self, iid: int, version: str) -> dict:
         about = self.describe_instance(iid)

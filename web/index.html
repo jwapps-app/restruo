@@ -234,7 +234,7 @@
         <input type="text" id="f-name" required placeholder="NAS (prod)">
         <label style="margin-top:12px">Manager</label>
         <span class="radio"><input type="radio" name="instType" id="f-type-portainer" value="portainer" checked> Portainer</span>
-        <span class="radio"><input type="radio" name="instType" id="f-type-arcane" value="arcane"> Arcane <span class="kind-tag">(read-only for now)</span></span>
+        <span class="radio"><input type="radio" name="instType" id="f-type-arcane" value="arcane"> Arcane</span>
         <label for="f-url" id="f-url-label">Portainer URL</label>
         <input type="url" id="f-url" required placeholder="https://192.168.1.20:9443">
         <div id="auth-choice">
@@ -245,7 +245,7 @@
         <div id="auth-key-fields">
           <label for="f-apikey"><span id="apikey-label">API token</span> <span id="apikey-hint"></span></label>
           <input type="password" id="f-apikey" placeholder="ptr_…">
-          <p class="count" id="apikey-help" style="display:none">Create one in Arcane under System → API Keys. A read-only key is enough.</p>
+          <p class="count" id="apikey-help" style="display:none">Create one in Arcane under System → API Keys. Permission to view is enough to see everything; the Update, Start and Stop buttons need it to allow those as well.</p>
         </div>
         <div id="auth-cred-fields" style="display:none">
           <label for="f-username">Username</label>
@@ -403,16 +403,20 @@
 
   function entriesOf(inst) {
     const iid = inst.instance.id;
+    // Which manager the row's buttons go through, for wording.
+    const via = { manager: inst.instance.kind || "portainer",
+                  managerLabel: inst.instance.kindLabel || "Portainer" };
+    const where = (r) => r.endpointId == null ? "" : `?endpointId=${encodeURIComponent(r.endpointId)}`;
     const stacks = inst.stacks.map((s) => {
       const info = updateInfoFor(iid, s.id);
       const checked = (info && info.images) || [];
       return {
-        kind: "stack", key: `${iid}:s:${s.id}`, iid, name: s.name, row: s,
+        kind: "stack", key: `${iid}:s:${s.endpointId ?? ""}:${s.id}`, iid, name: s.name, row: s, ...via,
         images: s.images, checked,
         updates: (info && info.updatesAvailable) || 0,
         unknown: checked.filter((i) => i.status === STATUS.UNKNOWN),
         down: s.stopped ? 1 : (s.downNames || []).length,
-        path: `/api/instances/${iid}/stacks/${encodeURIComponent(s.id)}`, query: "",
+        path: `/api/instances/${iid}/stacks/${encodeURIComponent(s.id)}`, query: where(s),
       };
     });
     const containers = (inst.containers || []).map((c) => {
@@ -420,13 +424,13 @@
       const checked = info
         ? [{ image: c.image, status: info.status, detail: info.detail, rebuild: info.rebuild }] : [];
       return {
-        kind: "container", key: `${iid}:c:${c.endpointId ?? ""}:${c.id}`, iid, name: c.name, row: c,
+        kind: "container", key: `${iid}:c:${c.endpointId ?? ""}:${c.id}`, iid, name: c.name, row: c, ...via,
         images: [c.image], checked,
         updates: info && info.status === STATUS.UPDATE ? 1 : 0,
         unknown: checked.filter((i) => i.status === STATUS.UNKNOWN),
         down: c.down ? 1 : 0,
         path: `/api/instances/${iid}/containers/${c.id}`,
-        query: c.endpointId == null ? "" : `?endpointId=${c.endpointId}`,
+        query: where(c),
       };
     });
     return [...stacks, ...containers];
@@ -496,7 +500,7 @@
     if (e.row.readOnly)
       return `<span class="ro-note" title="${esc(e.row.readOnlyReason || "")}">read-only</span>`;
     if (e.row.updateProtected)
-      return '<button class="update-btn" disabled title="This stack runs Portainer or a Portainer agent — redeploying it would stop the container carrying the command, so it could never finish. Update it from that host.">Update</button>';
+      return `<button class="update-btn" disabled title="${esc(e.row.protectedReason || "This stack runs Portainer or a Portainer agent — redeploying it would stop the container carrying the command, so it could never finish. Update it from that host.")}">Update</button>`;
     const op = activeOp(e.key, "update");
     const label = !op ? (e.updates ? "⬆ Update" : "Update")
       : op.phase === "busy" ? SPINNER + esc(op.label)
@@ -619,7 +623,7 @@
       const about = inst.instance;
       const canAct = about.canAct !== false;
       const kindTag = about.kindLabel
-        ? `<span class="kind-tag" title="${esc(about.warning || (canAct ? "" : "Restruo reads this manager and does not act through it yet"))}">${esc(about.kindLabel)}${about.version ? " " + esc(about.version) : ""}${canAct ? "" : " · read-only"}${about.warning ? " ⚠" : ""}</span>` : "";
+        ? `<span class="kind-tag" title="${esc(about.warning || (canAct ? "" : "Restruo reads this manager and does not act through it"))}">${esc(about.kindLabel)}${about.version ? " " + esc(about.version) : ""}${canAct ? "" : " · read-only"}${about.warning ? " ⚠" : ""}</span>` : "";
       // An answer that came too late for this page: shown, and said to be old.
       const staleNote = inst.stale
         ? `<div class="stack-body unreachable-note" style="color:var(--warn)">No fresh answer yet — this is what it said ${esc(String(inst.staleSeconds || 0))} s ago. It is still being asked.</div>` : "";
@@ -663,7 +667,7 @@
           ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
           ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
           ${badge}
-          ${inst.reachable && canAct ? `<button class="cleanup-btn" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : "Clean up"}</button>` : ""}
+          ${inst.reachable && canAct && about.canPrune !== false ? `<button class="cleanup-btn" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : "Clean up"}</button>` : ""}
           ${inst.reachable && canAct && all.length ?
             `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-all" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|all"${updatingAll ? " disabled" : ""}>${updatingAll ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
         </div>${staleNote}${versionNote}${envNote}${body}`;
@@ -898,7 +902,7 @@
         /* transient — try again */
       }
     }
-    return { ok: false, message: `Lost track of this update after ${Math.round(jobWaitSeconds / 60)} minutes — it was not seen to fail; check the stack in Portainer.` };
+    return { ok: false, message: `Lost track of this update after ${Math.round(jobWaitSeconds / 60)} minutes — it was not seen to fail; check it in the manager that runs it.` };
   }
 
   async function waitForBackend(seconds) {
@@ -982,20 +986,35 @@
     await notice(title, summary);
   }
 
+  // Every confirmation says which machine, and which manager will do it.
+  function whereAndWhose(entry) {
+    const host = entry.row.environment ? `On ${entry.row.environment}, through` : "Through";
+    return `${host} ${entry.managerLabel}.`;
+  }
+
   async function confirmUpdate(entry) {
     const r = entry.row;
     const isContainer = entry.kind === "container";
-    // Which of these applies is the server's call (app/dashboard.py); the
-    // page only words it.
+    const arcane = entry.manager === "arcane";
+    // Which of these applies is the server's call (app/dashboard.py and
+    // app/arcane.py); the page only words it.
     let text = isContainer
       ? "This pulls the image fresh and recreates the container with its existing configuration."
       : "This repulls the image(s) and redeploys the stack. Containers will restart.";
+    if (arcane)
+      text = isContainer
+        ? "Arcane pulls the image and replaces the container if that brought a newer one."
+        : "Arcane pulls the project's images and brings it up again. Containers whose image changed are replaced.";
     if (r.isSelf)
       text += " This looks like Restruo itself — the page will disconnect while it restarts, then reload automatically.";
     if (r.stopped)
       text = isContainer
         ? "This container is stopped. It is recreated on the freshly pulled image and then stopped again — Portainer's recreate starts it, so it runs for a moment."
         : "This stack is stopped, and it stays stopped: its images are pulled so that it starts on the new version next time. Nothing is started.";
+    if (arcane && !isContainer && !r.running)
+      text = "This project is not running, and it stays that way: its images are pulled so that it starts on the new version next time. Nothing is started.";
+    if (arcane && isContainer && r.stopped)
+      text = "This container is stopped. Arcane pulls its image and replaces the container if that brought a newer one. It is not started.";
     if (r.helper === "agent")
       text = "Portainer can't recreate its own agent — the command travels through it. " +
         "Restruo starts a short-lived helper on that host instead: it pulls the new image first, " +
@@ -1006,13 +1025,15 @@
         "swaps the container keeping its ports, mounts and settings, and puts the old one back if the new one doesn't start. " +
         "A new Portainer version upgrades its database on first start, and that cannot be undone by going back to the old image — " +
         "take a backup first (Portainer → Settings → Backup). This instance is unreachable for a minute or so while it happens.";
-    if (await confirmModal(`Update “${entry.name}”?`, text)) runUpdate(entry);
+    if (await confirmModal(`Update “${entry.name}”?`, `${whereAndWhose(entry)} ${text}`)) runUpdate(entry);
   }
 
   async function confirmPower(entry, verb) {
     if (verb === "stop") {
-      const yes = await confirmModal(`Stop “${entry.name}”?`,
-        "Its containers will shut down and stay down until you start them again.",
+      const what = entry.manager === "arcane" && entry.kind === "stack"
+        ? "Arcane brings the project down: its containers are removed, and it shows as not deployed until you start it again."
+        : "Its containers will shut down and stay down until you start them again.";
+      const yes = await confirmModal(`Stop “${entry.name}”?`, `${whereAndWhose(entry)} ${what}`,
         { okText: "Stop" });
       if (!yes) return;
     }

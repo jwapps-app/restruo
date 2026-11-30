@@ -34,9 +34,10 @@ separately.
   force-closed app reopens signed in.
 - Instances are added from a settings page — no config files, no restarts.
 
-- **Reads Arcane too.** Add an [Arcane](https://getarcane.app) manager beside your
-  Portainers and its projects appear in the same list, each stack shown once and labelled
-  with whoever manages it — see [More than one manager](#more-than-one-manager).
+- **Works with Arcane too.** Add an [Arcane](https://getarcane.app) manager beside your
+  Portainers and its projects appear in the same list with the same buttons, each stack
+  shown once and labelled with whoever manages it — see
+  [More than one manager](#more-than-one-manager).
 
 Stateless apart from its instance list: Portainer stays the source of truth for stacks.
 Built and tested against Portainer 2.x (Community Edition) and Arcane 3.
@@ -188,14 +189,24 @@ rather than your account password, with `smtp.gmail.com`, port `587`, STARTTLS.
 
 An instance is a Portainer or an [Arcane](https://getarcane.app) manager — choose which
 when you add it. For Arcane, create an API key under *System → API Keys* and give Restruo
-the manager's address, e.g. `http://192.168.1.20:3552`. Restruo only reads — environments,
-projects, containers and Docker info — so the key needs permission to view those and
-nothing more.
+the manager's address, e.g. `http://192.168.1.20:3552`. A key that may only view
+environments, projects, containers and Docker info shows everything; for the buttons it
+also has to be allowed to deploy and bring down projects and to start, stop and update
+containers. With a view-only key the buttons are there and Arcane refuses them.
 
-**Arcane is read-only for now.** Restruo lists its projects, their state and the updates
-Arcane has found, and sends it nothing but `GET` requests; its rows have no buttons.
-Update, start and stop still happen in Arcane. [What it asks of Arcane](docs/arcane-api.md)
-is written down, with the API description it was built from.
+An Arcane project gets the same three buttons as a Portainer stack, done by Arcane:
+
+- **Update** pulls the project's images and brings it up again, replacing the containers
+  whose image changed. Restruo then checks that they are running. A project that isn't
+  running is only pulled, and stays down.
+- **Stop** is `compose down`: the containers are removed, and the project shows as *not
+  deployed* until you start it.
+- **Start** brings it up.
+
+Update badges for Arcane's projects are Arcane's own findings — it already checks the
+registries, with its own logins. Restruo does not clean up through Arcane; use Arcane's
+prune for that. [What it asks of Arcane](docs/arcane-api.md) is written down, with the API
+description it was built from.
 
 Two managers pointed at one Docker host both see every container on it. Restruo shows
 each **once**, under the manager that owns it, and says who that is:
@@ -209,10 +220,14 @@ each **once**, under the manager that owns it, and says who that is:
 | `standalone` | A container that was just `docker run` | no compose labels at all |
 
 A manager's stack is only ever changed through that manager: Restruo will not update or
-stop an Arcane project or a Komodo stack by way of Portainer, whatever it is asked, because
-the manager that owns it would no longer know what it is running. Those rows are marked
-`read-only`. Containers nobody manages — run by hand, or from a compose file of your own —
-keep their buttons, as before.
+stop an Arcane project by way of Portainer, nor a Portainer stack by way of Arcane, nor a
+Komodo stack at all, whatever it is asked — the manager that owns it would no longer know
+what it is running. Those rows are marked `read-only`. Containers nobody manages — run by
+hand, or from a compose file of your own — keep their buttons, as before. Every
+confirmation says which host and which manager is about to act.
+
+Arcane is not stopped or replaced through Arcane, for the reason Portainer is not through
+Portainer: the command would be cut off by its own effect.
 
 An Arcane you have added tells Restruo where it keeps its projects. If a manager Restruo
 cannot ask keeps them somewhere unusual, say so with `RESTRUO_OWNER_PATHS`
@@ -331,8 +346,9 @@ update behind a reverse proxy isn't cut off mid-deploy by the proxy's timeout.
 Session-cookie requests that change something must also send `X-Restruo: 1`; basic auth
 (`curl -u`) does not need it.
 
-The update, start, stop and prune routes answer `400` for an Arcane instance, and for a
-container another manager owns.
+For an Arcane instance the stack id is the project's id, and the stack routes take
+`?endpointId=` too: a project is found on its host. Any of these routes answers `400` for
+something another manager owns, and prune does for an Arcane instance.
 
 ## Deployment notes
 

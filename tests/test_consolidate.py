@@ -91,15 +91,15 @@ def test_each_row_says_whose_it_is():
     }
 
 
-def test_only_the_owner_may_act_and_arcane_is_only_read():
+def test_only_the_owner_may_act():
     out = consolidate(sandbox(), Ownership())
     assert row(out, 5, "dozzle")["readOnly"] is False
     assert row(out, 5, "komodo-core-1")["readOnly"] is False, "nobody's manager owns it"
     assert row(out, 5, "portainer_agent")["readOnly"] is False
     komodo = row(out, 5, "whoami-komodo")
     assert komodo["readOnly"] is True and "only Komodo" in komodo["readOnlyReason"]
-    assert all(r["readOnly"] for r in out[1]["stacks"]), "Restruo does not act through Arcane yet"
-    assert "does not act through it yet" in row(out, 9, "whoami-arcane")["readOnlyReason"]
+    arcanes = row(out, 9, "whoami-arcane")
+    assert arcanes["readOnly"] is False and "readOnlyReason" not in arcanes, "its owner shows it"
 
 
 def test_arcanes_own_directory_is_learned_from_arcane():

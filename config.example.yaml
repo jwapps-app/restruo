@@ -17,7 +17,7 @@
 #   - name: "Arcane"
 #     type: arcane             # portainer (the default) or arcane
 #     base_url: "http://arcane.example.lan:3552"
-#     api_key: "arc_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"   # a read-only key is enough
+#     api_key: "arc_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"   # view-only shows everything; the buttons need more
 
 # Update checks: images on a floating tag are compared against the registry;
 # anything else (mariadb:11, digest pins) is skipped and shown as "pinned".
