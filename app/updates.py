@@ -12,22 +12,26 @@ import logging
 import time
 from pathlib import Path
 
+from . import status
+from .backends import backend_for
 from .config import UpdatesConfig
+from .consolidate import consolidate
 from .errors import RegistryError, describe
 from .inventory import StackEntry, read_inventory
 from .notifiers import Notifier, UpdateEvent
+from .ownership import PORTAINER, Ownership
 from .portainer import PortainerClient, normalize_container, profiled_images, stack_env
 from .registry import RegistryClient, parse_image_ref
 
 logger = logging.getLogger("restruo.updates")
 
-STATUS_UPDATE_AVAILABLE = "update-available"
-STATUS_UP_TO_DATE = "up-to-date"
-STATUS_PINNED = "pinned"
-STATUS_UNKNOWN = "unknown"
-STATUS_LOCAL = "local"
-STATUS_PRIVATE = "private"
-STATUS_NOT_DEPLOYED = "not-deployed"
+STATUS_UPDATE_AVAILABLE = status.UPDATE_AVAILABLE
+STATUS_UP_TO_DATE = status.UP_TO_DATE
+STATUS_PINNED = status.PINNED
+STATUS_UNKNOWN = status.UNKNOWN
+STATUS_LOCAL = status.LOCAL
+STATUS_PRIVATE = status.PRIVATE
+STATUS_NOT_DEPLOYED = status.NOT_DEPLOYED
 
 
 class UpdateChecker:
@@ -38,10 +42,14 @@ class UpdateChecker:
         settings: UpdatesConfig,
         notifiers: list[Notifier] | None = None,
         state_path: Path | None = None,
+        owners: Ownership | None = None,
     ):
-        # get_clients: callable returning [(instance_id, PortainerClient), ...],
-        # so the checker always sees the current set of managed instances.
+        # get_clients: callable returning [(instance_id, client), ...], so the
+        # checker always sees the current set of managed instances.
         self.get_clients = get_clients
+        # Who owns what, so a container two managers can see is reported —
+        # and mailed about — once.
+        self.owners = owners or Ownership()
         # settings is config.updates: which tags float, whether version tags
         # are checked too, and how often a scheduled check runs.
         self.floating_tags = set(settings.floating_tags)
@@ -252,7 +260,9 @@ class UpdateChecker:
             "detail": f"running {local_short} · registry {remote_digest.removeprefix('sha256:')[:12]}",
         }
 
-    async def _check_instance(self, iid: int, client: PortainerClient) -> dict:
+    async def check_portainer(self, iid: int, client: PortainerClient) -> dict:
+        """Check a Portainer: its images are compared with their registries
+        here, since Portainer keeps no finding of its own to read."""
         result = {
             "instance": {"id": iid, "name": client.instance.name},
             "stacks": [],
@@ -287,6 +297,8 @@ class UpdateChecker:
                                 "detail": f"could not list this environment's containers: {reason}"}
                                for raw in entry.images],
                     "updatesAvailable": 0,
+                    "_owner": PORTAINER, "_members": [],
+                    "_host": inventory.hosts.get(endpoint_id, ""),
                 }
             # A service behind a compose profile is never started by Portainer:
             # its image is declared but not deployed, and there is nothing on
@@ -313,6 +325,10 @@ class UpdateChecker:
                 "updatesAvailable": sum(
                     1 for c in checked if c["status"] == STATUS_UPDATE_AVAILABLE
                 ),
+                # For consolidate.py, as on the dashboard's rows.
+                "_owner": PORTAINER,
+                "_host": inventory.hosts.get(endpoint_id, ""),
+                "_members": [c.get("Id") for c in entry.containers],
             }
 
         async def check_standalone(endpoint_id: int, container: dict) -> dict:
@@ -321,7 +337,9 @@ class UpdateChecker:
             checked = await check_image_bounded(endpoint_id, normalized["image"], [container])
             environment = inventory.environments.get(endpoint_id)
             return {**normalized, **checked,
-                    **({"environment": environment} if environment else {})}
+                    **({"environment": environment} if environment else {}),
+                    "_host": inventory.hosts.get(endpoint_id, ""),
+                    "_labels": container.get("Labels") or {}}
 
         result["stacks"], result["containers"] = await asyncio.gather(
             asyncio.gather(*(check_stack(entry) for entry in inventory.stacks)),
@@ -378,14 +396,13 @@ class UpdateChecker:
             self._remote_tasks = {}
             self._inspect_tasks = {}
             try:
-                self.results = list(
-                    await asyncio.gather(
-                        *(
-                            self._check_instance(iid, client)
-                            for iid, client in self.get_clients()
-                        )
-                    )
-                )
+                found = await asyncio.gather(*(
+                    backend_for(client).check(iid, self)
+                    for iid, client in self.get_clients()
+                ))
+                # A container two managers both see is checked by both, and
+                # belongs in one result — its owner's.
+                self.results = consolidate(list(found), self.owners)
                 self.checked_at = time.time()
                 if notify:
                     await self._notify_new()

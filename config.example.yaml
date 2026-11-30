@@ -14,6 +14,10 @@
 #     base_url: "https://portainer-a.example.lan:9443"
 #     api_key: "ptr_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 #     verify_tls: false        # false for self-signed certs (common in home labs)
+#   - name: "Arcane"
+#     type: arcane             # portainer (the default) or arcane
+#     base_url: "http://arcane.example.lan:3552"
+#     api_key: "arc_xxxxxxxxxxxxxxxxxxxxxxxxxxxx"   # a read-only key is enough
 
 # Update checks: images on a floating tag are compared against the registry;
 # anything else (mariadb:11, digest pins) is skipped and shown as "pinned".
@@ -37,6 +41,14 @@ ui:
     enabled: true
     username: "admin"
     password_env: "DASHBOARD_PASSWORD"   # password comes from this env var, never from this file
+
+# Where a manager keeps its compose projects, when it is not the usual place.
+# Restruo tells who owns a stack by the directory it was deployed from. An
+# Arcane you have connected is asked; this is for a manager it cannot ask.
+# Equivalent to RESTRUO_OWNER_PATHS=komodo=/opt/komodo/stacks.
+# ownership:
+#   paths:
+#     komodo: ["/opt/komodo/stacks"]
 
 # How much Restruo logs: DEBUG, INFO, WARNING, ERROR or CRITICAL.
 # Equivalent to RESTRUO_LOG_LEVEL.

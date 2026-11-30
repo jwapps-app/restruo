@@ -41,6 +41,10 @@ class Inventory:
     # Environments as Portainer listed them, id -> name. One Portainer can
     # manage several (agents, remote hosts).
     environments: dict[int, str]
+    # The machine behind each environment, by the name its own Docker engine
+    # gives — the same whichever manager is asked, which the name someone
+    # typed into Portainer need not be.
+    hosts: dict[int, str]
     # Why the environments could not be listed, when they could not.
     environments_error: str | None
     # Containers of each environment that could be read…
@@ -63,16 +67,29 @@ class Inventory:
         return self.environments.get(endpoint_id) or f"env {endpoint_id}"
 
 
+def docker_hostname(endpoint: dict) -> str:
+    """The host's own name, from the snapshot Portainer keeps of each
+    environment's Docker engine. Empty when there is none yet."""
+    for snapshot in endpoint.get("Snapshots") or []:
+        raw = snapshot.get("DockerSnapshotRaw") if isinstance(snapshot, dict) else None
+        info = raw.get("Info") if isinstance(raw, dict) else None
+        if isinstance(info, dict) and info.get("Name"):
+            return str(info["Name"])
+    return ""
+
+
 async def read_inventory(client: PortainerClient) -> Inventory:
     """Walk one instance. Raises if its stacks cannot be listed — then nothing
     is known. Everything after that degrades piece by piece instead."""
     stacks = await client.list_stacks()
 
     environments: dict[int, str] = {}
+    hosts: dict[int, str] = {}
     environments_error: str | None = None
     try:
         for endpoint in await client.list_endpoints():
             environments[endpoint["Id"]] = endpoint.get("Name") or f"env {endpoint['Id']}"
+            hosts[endpoint["Id"]] = docker_hostname(endpoint) or environments[endpoint["Id"]]
     except Exception as exc:
         environments_error = describe(exc)
 
@@ -137,6 +154,7 @@ async def read_inventory(client: PortainerClient) -> Inventory:
     return Inventory(
         stacks=entries,
         environments=environments,
+        hosts=hosts,
         environments_error=environments_error,
         containers=containers,
         container_errors=container_errors,

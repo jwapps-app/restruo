@@ -1,8 +1,9 @@
-"""Restruo — multi-instance Portainer stack updater dashboard.
+"""Restruo — one dashboard over several Docker managers.
 
 This module is the HTTP surface and the wiring. A route parses the request,
 calls one function and shapes the response; what the buttons do lives in
 actions.py, what may run at once in operations.py, and who may ask in auth.py.
+What a manager is asked, whichever kind it is, is in backends.py.
 """
 
 import asyncio
@@ -19,13 +20,16 @@ from pydantic import BaseModel, ConfigDict
 from . import actions, auth, timing
 from .actions import Actions
 from .auth import SESSION_COOKIE, SESSION_TTL_SECONDS, LoginLimiter, SessionManager, require_auth
+from .backends import backend_for, client_for
 from .config import AppConfig, load_config
-from .dashboard import instance_view
+from .consolidate import consolidate
 from .errors import Refused, describe
+from .gather import Gatherer
 from .helper_runner import default_helper_image
 from .instances import ClientManager, InstanceRecord, InstanceStore, destination
 from .notifiers import EmailNotifier, UpdateEvent, build_notifiers, compose_body
 from .operations import Job, Operations
+from .ownership import Ownership
 from .portainer import PortainerClient
 from .registry import RegistryClient
 from .updates import UpdateChecker
@@ -67,6 +71,7 @@ async def lifespan(app: FastAPI):
             [
                 {
                     "name": i.name,
+                    "type": i.type,
                     "base_url": i.base_url,
                     "verify_tls": i.verify_tls,
                     "auth_type": "api_key",
@@ -84,6 +89,13 @@ async def lifespan(app: FastAPI):
         store.path.parent / "session_secret", config.ui.auth.password
     )
     app.state.limiter = LoginLimiter()
+    # Who deployed what: each manager's usual directory, what the
+    # configuration adds, and what an Arcane instance reports as it is read.
+    app.state.owners = Ownership()
+    for owner, paths in config.ownership.paths.items():
+        for path in paths:
+            app.state.owners.learn(owner, path)
+    app.state.gatherer = Gatherer()
 
     app.state.registry = RegistryClient(credentials={
         host: (creds.split(":", 1)[0], creds.split(":", 1)[1])
@@ -95,6 +107,7 @@ async def lifespan(app: FastAPI):
         config.updates,
         notifiers=build_notifiers(config),
         state_path=store.path.parent / "notified.json",
+        owners=app.state.owners,
     )
     # What is running right now, and the jobs that outlived their request.
     app.state.ops = Operations()
@@ -102,11 +115,12 @@ async def lifespan(app: FastAPI):
         app.state.ops,
         app.state.checker,
         helper_image=config.helper_image or default_helper_image(config.version),
+        owners=app.state.owners,
     )
     checker_task = None
     if config.updates.enabled:
         checker_task = asyncio.create_task(app.state.checker.run_periodic())
-    logger.info("Managing %d Portainer instance(s)", len(store.list()))
+    logger.info("Managing %d instance(s)", len(store.list()))
     yield
     if checker_task:
         checker_task.cancel()
@@ -114,6 +128,7 @@ async def lifespan(app: FastAPI):
             await checker_task
         except (asyncio.CancelledError, Exception):
             pass
+    await app.state.gatherer.aclose()
     await manager.aclose()
     await app.state.registry.aclose()
 
@@ -197,9 +212,18 @@ def _manager(request: Request) -> ClientManager:
 
 
 def _get_client(request: Request, iid: int) -> PortainerClient:
+    """The client an action goes through. Every action here is a Portainer
+    one, so an instance of a kind Restruo only reads is refused: nothing is
+    changed through a manager until that has been built and tested for it."""
     client = _manager(request).get(iid)
     if client is None:
         raise HTTPException(status_code=404, detail=f"No instance with id {iid}")
+    backend = backend_for(client)
+    if not backend.can_act:
+        raise Refused(
+            f"“{backend.name}” is an {backend.label} instance, which Restruo reads but "
+            f"does not act through yet. Make the change in {backend.label}."
+        )
     return client
 
 
@@ -240,6 +264,7 @@ class InstanceInput(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
 
     name: str
+    type: str = "portainer"
     baseUrl: str
     verifyTls: bool = True
     authType: str = "api_key"
@@ -250,6 +275,7 @@ class InstanceInput(BaseModel):
     def to_fields(self) -> dict:
         return {
             "name": self.name,
+            "type": self.type,
             "base_url": self.baseUrl,
             "verify_tls": self.verifyTls,
             "auth_type": self.authType,
@@ -260,27 +286,33 @@ class InstanceInput(BaseModel):
 
 
 async def _probe_record(record: InstanceRecord) -> dict:
-    """Try listing endpoints with the record's credentials."""
-    client = PortainerClient(record)
+    """Try the record's address and credentials, as the manager it says it is."""
+    client = client_for(record)
     try:
-        endpoints = await client.list_endpoints()
-        return {"ok": True, "error": None, "endpoints": len(endpoints)}
-    except Exception as exc:
-        return {"ok": False, "error": describe(exc), "endpoints": 0}
+        return await backend_for(client).probe()
     finally:
         await client.aclose()
 
 
 @app.get("/api/instances", dependencies=[Depends(require_auth)])
 async def list_instances(request: Request):
-    async def probe(iid: int, client: PortainerClient) -> dict:
+    async def probe(iid: int, client) -> dict:
         record = request.app.state.store.get(iid)
         entry = {**record.public(), "reachable": True, "error": None}
         try:
-            await client.list_endpoints()
-        except Exception as exc:
-            entry.update(reachable=False, error=describe(exc))
-            logger.warning("Instance %r unreachable: %s", record.name, describe(exc))
+            # The settings page is not held up by one that is switched off.
+            answer = await asyncio.wait_for(
+                backend_for(client).probe(), timing.INSTANCE_WAIT_SECONDS)
+        except asyncio.TimeoutError:
+            answer = {"ok": False,
+                      "error": f"No answer within {timing.INSTANCE_WAIT_SECONDS:g} s."}
+        if answer.get("version"):
+            entry["version"] = answer["version"]
+        if answer.get("warning"):
+            entry["warning"] = answer["warning"]
+        if not answer["ok"]:
+            entry.update(reachable=False, error=answer["error"])
+            logger.warning("Instance %r unreachable: %s", record.name, answer["error"])
             await client.reconnect()
         return entry
 
@@ -352,6 +384,9 @@ async def test_instance(request: Request, body: InstanceInput, id: int | None = 
         if existing:
             reusing = (fields["auth_type"] == "api_key" and not fields["api_key"]) or \
                 (fields["auth_type"] == "credentials" and not fields["password"])
+            if reusing and fields["type"] != existing.type:
+                return {"ok": False, "endpoints": 0,
+                        "error": "The kind of manager changed — enter its API key to test it."}
             if reusing and destination(fields["base_url"]) != destination(existing.base_url):
                 # A stored secret is only ever sent to the address it was
                 # saved for. Anything else would let a request that names a
@@ -376,12 +411,13 @@ async def test_instance(request: Request, body: InstanceInput, id: int | None = 
 
 @app.get("/api/stacks", dependencies=[Depends(require_auth)])
 async def list_all_stacks(request: Request):
-    return await asyncio.gather(
-        *(
-            instance_view(iid, client.instance.name, client)
-            for iid, client in _manager(request).items()
-        )
+    """Every instance's section. Each is asked at once and none is waited for
+    long (gather.py); what two managers both see is then shown once, under
+    its owner (consolidate.py)."""
+    sections = await request.app.state.gatherer.sections(
+        [(iid, backend_for(client)) for iid, client in _manager(request).items()]
     )
+    return consolidate(sections, request.app.state.owners)
 
 
 # --- actions --------------------------------------------------------------------

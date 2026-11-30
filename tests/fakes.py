@@ -96,3 +96,142 @@ class FakePortainer:
 
     async def aclose(self):
         pass
+
+
+class FakeArcaneServer:
+    """An Arcane manager, as its OpenAPI document (docs/arcane-openapi-v3.2.1.json)
+    describes it: /api/agents/{id}/…, X-API-Key, lists paged twenty at a time
+    with {data, pagination}, errors as RFC 7807 problems. Serve it to a real
+    ArcaneClient with `transport()`, so the client's own code is what runs.
+
+        arcane = FakeArcaneServer()
+        arcane.add_environment("0", "local", hostname="docker-infra")
+        arcane.add_project("0", "p1", "whoami", path="/app/data/projects/whoami")
+        arcane.add_container("0", "whoami-1", "traefik/whoami", project="p1")
+    """
+
+    KEY = "arc_test_key"
+
+    def __init__(self, version: str = "v3.2.1"):
+        self.version = version
+        self.environments: list[dict] = []
+        self.projects: dict[str, list[dict]] = {}
+        self.containers: dict[str, list[dict]] = {}
+        self.docker_names: dict[str, str] = {}
+        self.failing: dict[str, tuple[int, str]] = {}   # path prefix -> (status, detail)
+        self.requests: list[str] = []
+        self.methods: set[str] = set()
+        self.page_sizes: list[int] = []
+
+    def add_environment(self, env_id: str, name: str, *, hostname: str | None = None, **extra):
+        env = {"id": env_id, "name": name, "status": "online", "enabled": True,
+               "apiUrl": "http://x", **extra}
+        if hostname is not None:
+            env["agentHost"] = {"hostname": hostname}
+        self.environments.append(env)
+        self.projects.setdefault(env_id, [])
+        self.containers.setdefault(env_id, [])
+        return env
+
+    def add_project(self, env_id: str, project_id: str, name: str, *, path: str,
+                    images: tuple[str, ...] = (), **extra) -> dict:
+        project = {
+            "id": project_id, "name": name, "path": path, "status": "stopped",
+            "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-20T10:00:00Z",
+            "isArchived": False, "runningCount": 0, "serviceCount": len(images),
+            "tags": [], "services": [{"name": f"s{n}", "image": i, "command": [], "entrypoint": [],
+                                      "environment": {"DB_PASSWORD": "hunter2-in-compose"}}
+                                     for n, i in enumerate(images)],
+            # What a real listing carries and Restruo must never keep.
+            "composeContent": "services: {db: {environment: {POSTGRES_PASSWORD: hunter2-in-compose}}}",
+            "envContent": "SECRET_TOKEN=hunter2-in-env\n",
+            "runtimeServices": [],
+            **extra,
+        }
+        self.projects.setdefault(env_id, []).append(project)
+        return project
+
+    def add_container(self, env_id: str, name: str, image: str, *, project: str | None = None,
+                      working_dir: str | None = None, state: str = "running",
+                      status: str = "Up 2 hours", update: dict | None = None, **extra) -> dict:
+        number = sum(map(len, self.containers.values())) + 1
+        labels = {"maintainer": "someone", "secret.label": "hunter2-in-label"}
+        owner = next((p for p in self.projects.get(env_id, []) if p["id"] == project), None)
+        if owner is not None:
+            labels["com.docker.compose.project"] = owner["name"]
+            labels["com.docker.compose.project.working_dir"] = owner["path"]
+        if working_dir is not None:
+            labels["com.docker.compose.project"] = extra.pop("compose_project", name.rsplit("-", 1)[0])
+            labels["com.docker.compose.project.working_dir"] = working_dir
+        container = {
+            "id": extra.pop("id", f"{number:012x}"), "names": [f"/{name}"], "image": image,
+            "imageId": "sha256:" + f"{number:064x}", "state": state, "status": status,
+            "labels": labels, "created": 1, "command": "", "autoUpdateEnabled": False,
+            "hostConfig": {}, "mounts": [], "networkSettings": {"networks": {}}, "ports": [],
+            **({"updateInfo": update} if update is not None else {}), **extra,
+        }
+        if owner is not None:
+            owner["runtimeServices"].append(
+                {"containerId": container["id"], "containerName": name, "image": image,
+                 "name": name, "status": state})
+        self.containers.setdefault(env_id, []).append(container)
+        return container
+
+    # --- answering as Arcane does ---
+
+    def transport(self):
+        import httpx
+        return httpx.MockTransport(self._handle)
+
+    def _handle(self, request):
+        import httpx
+        path = request.url.path
+        self.requests.append(path)
+        self.methods.add(request.method)
+        problem = lambda status, title, detail: httpx.Response(  # noqa: E731
+            status, json={"title": title, "status": status, "detail": detail},
+            headers={"content-type": "application/problem+json"})
+        if not path.startswith("/api/"):
+            return httpx.Response(200, text="<html>the web app</html>")
+        path = path[len("/api"):]
+        if path == "/app/version":
+            return httpx.Response(200, json={"currentVersion": self.version,
+                                             "displayVersion": self.version})
+        if request.headers.get("X-API-Key") != self.KEY:
+            return problem(401, "Unauthorized", "Unauthorized: valid authentication required")
+        for prefix, (code, detail) in self.failing.items():
+            if path.startswith(prefix):
+                return problem(code, "Error", detail)
+
+        def page(items):
+            start = int(request.url.params.get("start", 0))
+            limit = int(request.url.params.get("limit", 20))
+            self.page_sizes.append(limit)
+            chunk = items[start:start + limit]
+            return httpx.Response(200, json={"success": True, "data": chunk, "pagination": {
+                "currentPage": start // limit + 1, "itemsPerPage": limit,
+                "totalItems": len(items), "totalPages": -(-len(items) // limit) or 1,
+                "hasNextPage": start + limit < len(items)}})
+
+        if path == "/agents":
+            return page(self.environments)
+        parts = path.strip("/").split("/")
+        if len(parts) >= 3 and parts[0] == "agents":
+            env_id, what = parts[1], "/".join(parts[2:])
+            if env_id not in self.projects:
+                return problem(404, "Not Found", "environment not found")
+            if what == "projects":
+                return page(self.projects[env_id])
+            if what == "containers":
+                return page(self.containers[env_id])
+            if what == "system/docker/info":
+                return httpx.Response(200, json={"Name": self.docker_names.get(env_id, ""),
+                                                 "ID": "engine"})
+        return problem(404, "Not Found", f"no route {path}")
+
+    def client(self, key: str | None = None, base_url: str = "http://arcane.test:3552"):
+        from app.arcane import ArcaneClient
+        from app.instances import InstanceRecord
+        record = InstanceRecord(id=9, name="Arcane", type="arcane", base_url=base_url,
+                                auth_type="api_key", api_key=key or self.KEY)
+        return ArcaneClient(record, transport=self.transport())

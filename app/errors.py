@@ -5,17 +5,29 @@ detail comes from describe(), so one failure reads the same wherever it shows.
 """
 
 
-class PortainerError(Exception):
-    """Raised when a Portainer instance returns an error response.
+class ManagerError(Exception):
+    """A manager — Portainer, Arcane — answered with an error. Carries its
+    own words verbatim, so a bad token or a permission problem is debuggable
+    from the dashboard."""
 
-    Carries Portainer's error body verbatim so bad tokens / RBAC problems are
-    debuggable from the dashboard.
-    """
+    manager = "The manager"
 
     def __init__(self, status_code: int, message: str):
         self.status_code = status_code
         self.message = message
-        super().__init__(f"Portainer returned {status_code}: {message}")
+        super().__init__(f"{self.manager} returned {status_code}: {message}")
+
+
+class PortainerError(ManagerError):
+    """Raised when a Portainer instance returns an error response."""
+
+    manager = "Portainer"
+
+
+class ArcaneError(ManagerError):
+    """Raised when an Arcane instance returns an error response."""
+
+    manager = "Arcane"
 
 
 class RegistryError(Exception):
@@ -61,7 +73,7 @@ def describe(exc: BaseException) -> str:
     is named by its type: some failures stringify to nothing — httpx timeouts
     in particular — and "ConnectError: …" says more than the text alone.
     """
-    if isinstance(exc, PortainerError):
+    if isinstance(exc, ManagerError):
         return exc.message
     if isinstance(exc, Refused):
         return exc.detail

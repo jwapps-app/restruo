@@ -31,6 +31,8 @@ class InstanceConfig(BaseModel):
     base_url: str
     api_key: str
     verify_tls: bool = True
+    # "portainer" or "arcane".
+    type: str = "portainer"
 
     @field_validator("base_url")
     @classmethod
@@ -202,6 +204,44 @@ class EmailConfig(BaseModel):
         return bool(self.host and self.recipients and self.from_address)
 
 
+def _owner_paths_default() -> dict[str, list[str]]:
+    """RESTRUO_OWNER_PATHS="arcane=/srv/arcane/projects,komodo=/opt/komodo/stacks"
+    — directories a manager keeps its compose projects in, added to the ones
+    each uses out of the box."""
+    out: dict[str, list[str]] = {}
+    for entry in _env_str("RESTRUO_OWNER_PATHS").split(","):
+        owner, _, path = entry.strip().partition("=")
+        if owner.strip() and path.strip():
+            out.setdefault(owner.strip().lower(), []).append(path.strip())
+    return out
+
+
+class OwnershipConfig(BaseModel):
+    """Which manager deployed a compose project is read from the directory it
+    was deployed from (see app/ownership.py). Each manager's usual directory
+    is built in; these are added to them, for an install that moved one. An
+    Arcane instance also reports its own, so it rarely needs listing here."""
+    paths: dict[str, list[str]] = Field(
+        default_factory=_owner_paths_default, validate_default=True)
+
+    @field_validator("paths")
+    @classmethod
+    def known_owners_and_real_paths(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        managers = ("portainer", "arcane", "komodo")
+        for owner, paths in value.items():
+            if owner not in managers:
+                raise ValueError(
+                    f"RESTRUO_OWNER_PATHS names {owner!r}; it must be one of {', '.join(managers)}"
+                )
+            for path in paths:
+                if not path.startswith("/") or path.rstrip("/") == "":
+                    raise ValueError(
+                        f"RESTRUO_OWNER_PATHS: {path!r} for {owner} must be an absolute "
+                        "directory, and not the root"
+                    )
+        return value
+
+
 DEFAULT_CONFIG_PATH = "/config/config.yaml"
 DEFAULT_DATA_PATH = "/data/instances.json"
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
@@ -214,6 +254,7 @@ class AppConfig(BaseModel):
     ui: UIConfig = Field(default_factory=UIConfig)
     updates: UpdatesConfig = Field(default_factory=UpdatesConfig)
     email: EmailConfig = Field(default_factory=EmailConfig)
+    ownership: OwnershipConfig = Field(default_factory=OwnershipConfig)
     # Where the instance list lives; the session secret and the record of
     # what has been emailed sit beside it.
     data_path: str = Field(default_factory=lambda: _env_str("DATA_PATH") or DEFAULT_DATA_PATH)

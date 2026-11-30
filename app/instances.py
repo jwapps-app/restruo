@@ -1,9 +1,10 @@
-"""Persistent store for Portainer instances, managed from the settings UI.
+"""Persistent store for the managers Restruo reads, managed from the settings UI.
 
 Instances live in a JSON file on a writable volume (config.data_path: by
-default /data/instances.json, overridden with DATA_PATH). Each instance
-authenticates with either an API token or a username/password. Secrets are stored server-side only and never returned
-by the API.
+default /data/instances.json, overridden with DATA_PATH). An instance is a
+Portainer — authenticated with an API token or a username and password — or
+an Arcane, authenticated with an API key. Secrets are stored server-side
+only and never returned by the API.
 """
 
 from __future__ import annotations
@@ -18,8 +19,8 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from . import timing
+from .backends import client_for
 from .config import check_base_url
-from .portainer import PortainerClient
 
 
 def destination(url: str) -> str:
@@ -38,6 +39,9 @@ class InstanceRecord(BaseModel):
 
     id: int
     name: str
+    # Which manager this is. A record written before there was a choice has
+    # no type, and is a Portainer.
+    type: Literal["portainer", "arcane"] = "portainer"
     base_url: str
     verify_tls: bool = True
     auth_type: Literal["api_key", "credentials"] = "api_key"
@@ -56,6 +60,9 @@ class InstanceRecord(BaseModel):
             raise ValueError("auth_type 'api_key' requires api_key")
         if self.auth_type == "credentials" and not (self.username and self.password):
             raise ValueError("auth_type 'credentials' requires username and password")
+        if self.type == "arcane" and self.auth_type != "api_key":
+            raise ValueError("an Arcane instance signs in with an API key "
+                             "(System → API Keys in Arcane), not a username and password")
         return self
 
     def public(self) -> dict:
@@ -63,6 +70,7 @@ class InstanceRecord(BaseModel):
         return {
             "id": self.id,
             "name": self.name,
+            "type": self.type,
             "baseUrl": self.base_url,
             "verifyTls": self.verify_tls,
             "authType": self.auth_type,
@@ -160,6 +168,12 @@ class InstanceStore:
                     "The address changed — enter the API key or password again, so the "
                     "stored one is never sent somewhere it was not saved for."
                 )
+            if (fields.get("type") or existing.type) != existing.type and not supplied:
+                # A Portainer token is no use to an Arcane, and is not offered to one.
+                raise ValueError(
+                    "The kind of manager changed — enter its API key, so a key saved "
+                    "for one is never sent to the other."
+                )
             for key, value in fields.items():
                 if key in ("api_key", "password") and not value:
                     continue
@@ -208,19 +222,20 @@ class InstanceStore:
 
 
 class ClientManager:
-    """Keeps one PortainerClient per stored instance; rebuilt after any change."""
+    """Keeps one client per stored instance — a PortainerClient or an
+    ArcaneClient, by the instance's type; rebuilt after any change."""
 
     def __init__(self, store: InstanceStore):
         self.store = store
-        self._clients: dict[int, PortainerClient] = {}
+        self._clients: dict[int, object] = {}
         self._retiring: set[asyncio.Task] = set()
 
-    def items(self) -> list[tuple[int, PortainerClient]]:
+    def items(self) -> list[tuple[int, object]]:
         return [
             (r.id, self._clients[r.id]) for r in self.store.list() if r.id in self._clients
         ]
 
-    def get(self, iid: int) -> PortainerClient | None:
+    def get(self, iid: int):
         return self._clients.get(iid)
 
     async def refresh(self) -> None:
@@ -233,24 +248,24 @@ class ClientManager:
         holds it finishes on it, and it is closed once that could be over.
         """
         old = self._clients
-        fresh: dict[int, PortainerClient] = {}
+        fresh: dict[int, object] = {}
         for record in self.store.list():
             existing = old.get(record.id)
             if existing is not None and existing.instance == record:
                 fresh[record.id] = existing
             else:
-                fresh[record.id] = PortainerClient(record)
+                fresh[record.id] = client_for(record)
         self._clients = fresh
         for iid, client in old.items():
             if fresh.get(iid) is not client:
                 self._retire(client)
 
-    def _retire(self, client: PortainerClient) -> None:
+    def _retire(self, client) -> None:
         task = asyncio.create_task(self._close_later(client))
         self._retiring.add(task)
         task.add_done_callback(self._retiring.discard)
 
-    async def _close_later(self, client: PortainerClient) -> None:
+    async def _close_later(self, client) -> None:
         try:
             await asyncio.sleep(timing.RETIRE_AFTER_SECONDS)
         finally:

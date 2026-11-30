@@ -14,10 +14,31 @@ Modules read these as `timing.NAME` at call time, so a test can shorten one.
 # Reads (list/get) should fail fast; a redeploy legitimately takes minutes
 # because Portainer pulls images before recreating containers.
 READ_TIMEOUT = 10.0
+# A host that is switched off does not refuse a connection, it ignores it,
+# and the wait is the whole timeout. Three seconds is long for a LAN.
+CONNECT_TIMEOUT = 3.0
 REDEPLOY_TIMEOUT = 600.0
 # A connection pool replaced after a failed probe stays open this long, so a
 # deploy already in flight on it can finish.
 POOL_RETIRE_SECONDS = REDEPLOY_TIMEOUT + 60
+
+# --- the dashboard's patience -------------------------------------------------
+
+# How long the page waits for any one instance before drawing its section
+# without it. Instances are asked at once, so this is also the most a dead
+# one can add to a page load.
+INSTANCE_WAIT_SECONDS = 4.0
+# The page asks again within this long when something is missing (see
+# scheduleRefresh in web/index.html: 10, 20, then every 30 seconds).
+PAGE_RETRY_SECONDS = 30.0
+# An answer that arrived after the page stopped waiting is shown to the next
+# request, if that comes while it is still news.
+LATE_ANSWER_FRESH_SECONDS = PAGE_RETRY_SECONDS + 15
+# An instance whose last answer was a failure is not waited for again for
+# this long; it is asked in the background on every request meanwhile, and
+# shown as soon as it answers. Longer than the page's retry, so a page left
+# open on a dead instance never waits for it twice.
+UNREACHABLE_MEMORY_SECONDS = 4 * PAGE_RETRY_SECONDS
 
 # --- watching a stack redeploy ----------------------------------------------
 

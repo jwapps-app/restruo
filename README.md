@@ -34,8 +34,12 @@ separately.
   force-closed app reopens signed in.
 - Instances are added from a settings page — no config files, no restarts.
 
+- **Reads Arcane too.** Add an [Arcane](https://getarcane.app) manager beside your
+  Portainers and its projects appear in the same list, each stack shown once and labelled
+  with whoever manages it — see [More than one manager](#more-than-one-manager).
+
 Stateless apart from its instance list: Portainer stays the source of truth for stacks.
-Built and tested against Portainer 2.x (Community Edition).
+Built and tested against Portainer 2.x (Community Edition) and Arcane 3.
 
 ## Quick start
 
@@ -93,6 +97,7 @@ Everything is optional except the password.
 | `RESTRUO_SMTP_SECURITY` | `starttls` | `starttls`, `ssl`, or `none` |
 | `RESTRUO_HELPER_IMAGE` | this build's image | Image the update helper runs from, for Portainer and agent updates — set it if your hosts pull from a mirror |
 | `RESTRUO_REGISTRY_AUTH` | — | Logins for private registries, `host=user:token` (comma-separate several) — e.g. `ghcr.io=me:ghp_…` with a `read:packages` token |
+| `RESTRUO_OWNER_PATHS` | each manager's usual directory | Where a manager keeps its compose projects, when it isn't the usual place: `manager=/absolute/path`, comma-separate several. See [More than one manager](#more-than-one-manager) |
 | `RESTRUO_LOG_LEVEL` | `INFO` | How much Restruo logs: `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL` |
 
 For the rest (update-check interval, disabling auth, pre-seeding instances) mount a YAML
@@ -179,6 +184,43 @@ email** button, so you can prove the settings work without waiting for the next 
 For Gmail, use an [App Password](https://support.google.com/accounts/answer/185833)
 rather than your account password, with `smtp.gmail.com`, port `587`, STARTTLS.
 
+## More than one manager
+
+An instance is a Portainer or an [Arcane](https://getarcane.app) manager — choose which
+when you add it. For Arcane, create an API key under *System → API Keys* (a read-only one
+is enough) and give Restruo the manager's address, e.g. `http://192.168.1.20:3552`.
+
+**Arcane is read-only for now.** Restruo lists its projects, their state and the updates
+Arcane has found, and sends it nothing but `GET` requests; its rows have no buttons.
+Update, start and stop still happen in Arcane. [What it asks of Arcane](docs/arcane-api.md)
+is written down, with the API description it was built from.
+
+Two managers pointed at one Docker host both see every container on it. Restruo shows
+each **once**, under the manager that owns it, and says who that is:
+
+| Label | Meaning | Told by the directory it was deployed from |
+|-------|---------|-----|
+| `Portainer` | A Portainer stack | `/data/compose/<id>` |
+| `Arcane` | An Arcane project | `/app/data/projects/<name>`, or wherever your Arcane says it keeps them |
+| `Komodo` | A Komodo stack | `/etc/komodo/stacks/<name>` |
+| `compose, by hand` | `docker compose up` in a directory of your own | anywhere else |
+| `standalone` | A container that was just `docker run` | no compose labels at all |
+
+A manager's stack is only ever changed through that manager: Restruo will not update or
+stop an Arcane project or a Komodo stack by way of Portainer, whatever it is asked, because
+the manager that owns it would no longer know what it is running. Those rows are marked
+`read-only`. Containers nobody manages — run by hand, or from a compose file of your own —
+keep their buttons, as before.
+
+An Arcane you have added tells Restruo where it keeps its projects. If a manager Restruo
+cannot ask keeps them somewhere unusual, say so with `RESTRUO_OWNER_PATHS`
+(`komodo=/opt/komodo/stacks`).
+
+A project Arcane holds but has not deployed is listed as **not deployed** rather than
+left out. And an instance that does not answer costs the page about four seconds, once:
+it gets a card saying so, the others are drawn without waiting for it, and it fills in
+when it responds. While it is down it is not waited for again.
+
 ## Updating Portainer and its agents
 
 Portainer cannot recreate these two itself. It relays every command for an agent
@@ -263,11 +305,11 @@ API docs routes.
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/api/instances` | Managed instances + reachability (never secrets) |
-| POST | `/api/instances` | Add an instance |
+| POST | `/api/instances` | Add an instance. `type` is `portainer` (the default) or `arcane` |
 | PUT | `/api/instances/{iid}` | Edit an instance (blank secret = keep existing) |
 | DELETE | `/api/instances/{iid}` | Remove an instance |
 | POST | `/api/instances/test` | Test a connection without saving |
-| GET | `/api/stacks` | All stacks and standalone containers, with state |
+| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`) and `readOnly` |
 | POST | `/api/instances/{iid}/stacks/{sid}/update` | Repull + redeploy one stack |
 | POST | `/api/instances/{iid}/stacks/{sid}/start`, `/stop` | Start or stop a stack |
 | POST | `/api/instances/{iid}/containers/{cid}/update?endpointId=` | Repull + recreate one container. `endpointId` is required: ids are unique per host, and cloned hosts share them |
@@ -286,6 +328,9 @@ update behind a reverse proxy isn't cut off mid-deploy by the proxy's timeout.
 
 Session-cookie requests that change something must also send `X-Restruo: 1`; basic auth
 (`curl -u`) does not need it.
+
+The update, start, stop and prune routes answer `400` for an Arcane instance, and for a
+container another manager owns.
 
 ## Deployment notes
 

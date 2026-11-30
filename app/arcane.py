@@ -1,0 +1,492 @@
+"""Reading an Arcane manager.
+
+Arcane (getarcane.app) keeps compose projects the way Portainer keeps stacks.
+One manager fronts many hosts: each is an "environment", reached through an
+agent that dials out to the manager. Everything here is read-only.
+
+The contract is Arcane's own OpenAPI document, kept in
+docs/arcane-openapi-v3.2.1.json; docs/arcane-api.md lists the calls made
+here and the fields read from each, which is the surface to re-check when
+Arcane is upgraded.
+
+What Arcane sends is cut down to the fields this module names the moment it
+arrives. A project comes with its compose file and its .env — which is where
+the passwords are — and none of that is kept, logged or passed on.
+"""
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import httpx
+
+from . import status, timing
+from .errors import ArcaneError, describe
+from .health import container_is_down, is_stopped
+from .ownership import PROJECT_LABEL, SWARM_STACK_LABEL, WORKING_DIR_LABEL
+from .portainer import container_name, normalize_container
+
+logger = logging.getLogger("restruo.arcane")
+
+# The major version this was written against. Another one may have moved
+# things; the dashboard says so rather than guessing.
+SUPPORTED_MAJOR = 3
+
+PAGE_SIZE = 100
+MAX_PAGES = 50
+
+# Ids go into URLs and into the page. Arcane's are short opaque strings
+# ("0" for the manager's own host); anything else is not acted on.
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_CONTAINER_ID_RE = re.compile(r"[0-9a-fA-F]{12,64}")
+
+# The only labels read from a container: which compose project it belongs
+# to and where that was deployed from. Labels can hold anything, so the rest
+# is dropped.
+_KEPT_LABELS = (WORKING_DIR_LABEL, PROJECT_LABEL, SWARM_STACK_LABEL,
+                "com.docker.compose.service")
+
+_UPDATE_FIELDS = ("hasUpdate", "error", "currentDigest", "latestDigest",
+                  "currentVersion", "latestVersion", "updateType", "checkTime")
+
+
+def _well_formed_id(value) -> bool:
+    return isinstance(value, str) and bool(_ID_RE.fullmatch(value))
+
+
+def _update_info(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    return {key: raw.get(key) for key in _UPDATE_FIELDS}
+
+
+def _container(raw: dict) -> dict | None:
+    """One container, in the shape the Docker API (and so the rest of this
+    codebase) uses, plus what Arcane's watcher last said about its image."""
+    cid = raw.get("id")
+    if not isinstance(cid, str) or not _CONTAINER_ID_RE.fullmatch(cid):
+        return None
+    labels = raw.get("labels") if isinstance(raw.get("labels"), dict) else {}
+    return {
+        "Id": cid,
+        "Names": [n for n in (raw.get("names") or []) if isinstance(n, str)],
+        "Image": str(raw.get("image") or ""),
+        "ImageID": str(raw.get("imageId") or ""),
+        "State": str(raw.get("state") or ""),
+        "Status": str(raw.get("status") or ""),
+        "Labels": {k: str(labels[k]) for k in _KEPT_LABELS if labels.get(k)},
+        "update": _update_info(raw.get("updateInfo")),
+    }
+
+
+def _project(raw: dict) -> dict | None:
+    if not _well_formed_id(raw.get("id")):
+        return None
+    updates = raw.get("updateInfo") if isinstance(raw.get("updateInfo"), dict) else {}
+    by_ref = updates.get("updateInfoByRef") if isinstance(updates.get("updateInfoByRef"), dict) else {}
+    return {
+        "id": raw["id"],
+        "name": str(raw.get("name") or raw.get("composeName") or raw.get("dirName") or raw["id"]),
+        "path": str(raw.get("path") or ""),
+        "root": str(raw.get("projectsRoot") or ""),
+        # Arcane's own word for its state, shown as-is; nothing is decided on it.
+        "status": str(raw.get("status") or ""),
+        "discovered": bool(raw.get("isDiscovered")),
+        "git": bool(raw.get("gitRepositoryURL")),
+        "updatedAt": raw.get("updatedAt") or raw.get("createdAt"),
+        # What it would run: the image of each service in its compose file.
+        "declared": [
+            str(s["image"]) for s in (raw.get("services") or [])
+            if isinstance(s, dict) and s.get("image")
+        ],
+        # What Arcane sees running for it.
+        "runtime": [
+            {"containerId": str(s.get("containerId") or ""), "image": str(s.get("image") or "")}
+            for s in (raw.get("runtimeServices") or []) if isinstance(s, dict)
+        ],
+        "updates": {str(ref): _update_info(info) for ref, info in by_ref.items()},
+    }
+
+
+class ArcaneClient:
+    """Async client for one Arcane manager, authenticated with an API key
+    (System → API Keys in Arcane). A read-only key is all it needs."""
+
+    kind = "arcane"
+
+    def __init__(self, instance, transport: httpx.AsyncBaseTransport | None = None):
+        self.instance = instance
+        self._injected_transport = transport
+        self._client = self._new_client()
+
+    def _new_client(self) -> httpx.AsyncClient:
+        transport = self._injected_transport
+        if transport is None:
+            transport = httpx.AsyncHTTPTransport(verify=self.instance.verify_tls)
+        return httpx.AsyncClient(
+            base_url=self.instance.base_url,
+            headers={"X-API-Key": self.instance.api_key or ""},
+            timeout=httpx.Timeout(timing.READ_TIMEOUT, connect=timing.CONNECT_TIMEOUT),
+            transport=transport,
+        )
+
+    async def reconnect(self) -> None:
+        """Start the next poll from a clean connection pool. Nothing long
+        runs on this client, so the old pool can go at once."""
+        old, self._client = self._client, self._new_client()
+        try:
+            await old.aclose()
+        except Exception:
+            pass
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def _get(self, path: str, params: dict | None = None) -> dict:
+        response = await self._client.get(f"/api{path}", params=params)
+        if response.is_error:
+            # Arcane answers errors as RFC 7807 problems: title, status, detail.
+            try:
+                body = response.json()
+                message = body.get("detail") or body.get("title") or response.text
+            except ValueError:
+                message = response.text
+            raise ArcaneError(response.status_code, str(message).strip() or "no reason given")
+        body = response.json()
+        if not isinstance(body, dict):
+            raise ArcaneError(response.status_code, f"unexpected answer from {path}")
+        return body
+
+    async def _paged(self, path: str, params: dict | None = None) -> list[dict]:
+        """Every item of a listing. Arcane pages at twenty by default, which
+        is fewer than the containers on one busy host."""
+        items: list[dict] = []
+        for page in range(MAX_PAGES):
+            body = await self._get(path, {**(params or {}), "start": page * PAGE_SIZE,
+                                          "limit": PAGE_SIZE})
+            batch = body.get("data") or []
+            items.extend(item for item in batch if isinstance(item, dict))
+            more = (body.get("pagination") or {}).get("hasNextPage")
+            if not more or len(batch) < PAGE_SIZE:
+                break
+        return items
+
+    async def version(self) -> str:
+        """The manager's version, e.g. "v3.2.1". Needs no key."""
+        body = await self._get("/app/version")
+        return str(body.get("displayVersion") or body.get("currentVersion") or "")
+
+    async def list_environments(self) -> list[dict]:
+        """The hosts this manager fronts: its own, and one per agent."""
+        out = []
+        for raw in await self._paged("/agents"):
+            if not _well_formed_id(raw.get("id")):
+                logger.warning("Ignoring an environment with a malformed id: %r", str(raw.get("id"))[:60])
+                continue
+            host = raw.get("agentHost") if isinstance(raw.get("agentHost"), dict) else {}
+            out.append({
+                "id": raw["id"],
+                "name": str(raw.get("name") or f"env {raw['id']}"),
+                "status": str(raw.get("status") or ""),
+                "enabled": raw.get("enabled") is not False,
+                "connected": raw.get("connected"),      # None when Arcane does not say
+                "hostname": str(host.get("hostname") or ""),
+            })
+        return out
+
+    async def list_projects(self, environment_id: str) -> list[dict]:
+        projects = []
+        for raw in await self._paged(f"/agents/{environment_id}/projects"):
+            project = _project(raw)
+            if project is None:
+                logger.warning("Ignoring a project with a malformed id: %r", str(raw.get("id"))[:60])
+            else:
+                projects.append(project)
+        return projects
+
+    async def list_containers(self, environment_id: str) -> list[dict]:
+        """All containers on the host — Arcane's own included, so this sees
+        what the Docker socket sees and can be compared with another manager."""
+        raws = await self._paged(
+            f"/agents/{environment_id}/containers",
+            {"includeInternal": "true", "includeHidden": "true"},
+        )
+        return [c for c in map(_container, raws) if c is not None]
+
+    async def docker_hostname(self, environment_id: str) -> str:
+        """The host's own name, from its Docker engine."""
+        body = await self._get(f"/agents/{environment_id}/system/docker/info")
+        info = body.get("data") if isinstance(body.get("data"), dict) else body
+        return str(info.get("Name") or "")
+
+
+def major_version(version: str) -> int | None:
+    match = re.match(r"v?(\d+)", version or "")
+    return int(match.group(1)) if match else None
+
+
+def version_warning(version: str) -> str | None:
+    major = major_version(version)
+    if major is None or major == SUPPORTED_MAJOR:
+        return None
+    return (f"This is Arcane {version}; Restruo was written against version "
+            f"{SUPPORTED_MAJOR}. What it shows may be incomplete.")
+
+
+# --- one reading of what an Arcane manager runs --------------------------------
+
+
+@dataclass
+class ProjectEntry:
+    environment_id: str
+    project: dict
+    containers: list[dict]      # what exists for it on the host; may be none
+
+
+@dataclass
+class ArcaneInventory:
+    version: str
+    environments: dict[str, str]            # id -> name, every one Arcane lists
+    hosts: dict[str, str]                   # id -> the machine's own hostname
+    containers: dict[str, list[dict]]       # of each environment that could be read
+    errors: dict[str, str]                  # id -> why it could not be
+    projects: list[ProjectEntry]
+    loose: list[tuple[str, dict]]           # containers in none of Arcane's projects
+    roots: set[str] = field(default_factory=set)   # where Arcane keeps its projects
+
+    def environment_name(self, environment_id: str) -> str:
+        return self.environments.get(environment_id) or f"env {environment_id}"
+
+
+def _members(project: dict, containers: list[dict]) -> list[dict]:
+    """The containers that belong to a project: the ones Arcane names, and
+    the ones compose labelled as deployed from the project's directory."""
+    named = {s["containerId"] for s in project["runtime"] if s["containerId"]}
+    path = project["path"].rstrip("/")
+    own = []
+    for container in containers:
+        deployed_from = (container["Labels"].get(WORKING_DIR_LABEL) or "").rstrip("/")
+        if container["Id"] in named or (path and deployed_from == path):
+            own.append(container)
+    return own
+
+
+async def read_arcane(client: ArcaneClient) -> ArcaneInventory:
+    """Walk one manager. Raises if its environments cannot be listed — then
+    nothing is known. Each environment after that fails on its own."""
+    environments = await client.list_environments()
+    try:
+        version = await client.version()
+    except Exception:
+        version = ""
+
+    names = {e["id"]: e["name"] for e in environments}
+    hosts: dict[str, str] = {}
+    containers: dict[str, list[dict]] = {}
+    errors: dict[str, str] = {}
+    listed: dict[str, list[dict]] = {}
+
+    async def read(environment: dict):
+        env_id = environment["id"]
+        if environment["connected"] is False:
+            # Arcane would only time out asking an agent it has no line to.
+            said = f" (Arcane says: {environment['status']})" if environment["status"] else ""
+            errors[env_id] = f"its agent is not connected{said}"
+            return
+        try:
+            listed[env_id], containers[env_id] = await asyncio.gather(
+                client.list_projects(env_id), client.list_containers(env_id)
+            )
+        except Exception as exc:
+            containers.pop(env_id, None)
+            errors[env_id] = describe(exc)
+            return
+        hostname = environment["hostname"]
+        if not hostname:
+            # The manager's own host has no agent to report it.
+            try:
+                hostname = await client.docker_hostname(env_id)
+            except Exception:
+                hostname = ""
+        hosts[env_id] = hostname or environment["name"]
+
+    await asyncio.gather(*(read(e) for e in environments if e["enabled"]))
+
+    projects: list[ProjectEntry] = []
+    loose: list[tuple[str, dict]] = []
+    roots: set[str] = set()
+    for env_id, found in listed.items():
+        claimed: set[str] = set()
+        for project in found:
+            own = _members(project, containers.get(env_id, []))
+            claimed.update(c["Id"] for c in own)
+            projects.append(ProjectEntry(env_id, project, own))
+            if project["root"]:
+                roots.add(project["root"])
+        loose.extend((env_id, c) for c in containers.get(env_id, []) if c["Id"] not in claimed)
+
+    return ArcaneInventory(
+        version=version, environments=names, hosts=hosts, containers=containers,
+        errors=errors, projects=projects, loose=loose, roots=roots,
+    )
+
+
+# --- the dashboard's rows -------------------------------------------------------
+
+
+def _epoch(when) -> float | None:
+    """Arcane sends times as ISO 8601; the page takes seconds since 1970."""
+    if not isinstance(when, str) or not when:
+        return None
+    try:
+        return datetime.fromisoformat(when.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _project_images(entry: ProjectEntry) -> list[str]:
+    """What the project runs if anything of it exists, else what its compose
+    file says it would."""
+    running = [c["Image"] for c in entry.containers if c["Image"]]
+    images = running or [s["image"] for s in entry.project["runtime"] if s["image"]] \
+        or entry.project["declared"]
+    return list(dict.fromkeys(images))
+
+
+def project_row(entry: ProjectEntry, inventory: ArcaneInventory) -> dict:
+    project, own = entry.project, entry.containers
+    # A project is a directory with a compose file in it; saving one starts
+    # nothing. "Exists" and "is deployed" are different facts, read from
+    # the host: deployed means some container of it is there.
+    deployed = bool(own)
+    stopped = deployed and all(is_stopped(c) for c in own)
+    return {
+        "id": project["id"],
+        "name": project["name"],
+        "endpointId": entry.environment_id,
+        "type": "compose",
+        "git": project["git"],
+        "status": "not-deployed" if not deployed else "inactive" if stopped else "active",
+        "managerStatus": project["status"],
+        "images": _project_images(entry),
+        "updatedAt": _epoch(project["updatedAt"]),
+        "containersTotal": len(own),
+        "downNames": [] if stopped else [container_name(c) for c in own if container_is_down(c)],
+        "unchecked": False,
+        "environment": inventory.environment_name(entry.environment_id),
+        "deployed": deployed,
+        "stopped": stopped,
+        "running": deployed and not stopped,
+        "selfCritical": False,
+        "updateProtected": False,
+        "isSelf": False,
+        "_host": inventory.hosts.get(entry.environment_id, ""),
+        "_members": [c["Id"] for c in own],
+        "_dir": project["path"],
+    }
+
+
+def container_row(environment_id: str, container: dict, inventory: ArcaneInventory) -> dict:
+    row = normalize_container(container, environment_id)
+    row.update(
+        environment=inventory.environment_name(environment_id),
+        stopped=is_stopped(container),
+        running=container["State"].lower() == "running",
+        helper="",
+        selfCritical=False,
+        isSelf=False,
+        _host=inventory.hosts.get(environment_id, ""),
+        _labels=container["Labels"],
+    )
+    return row
+
+
+def environment_errors(inventory: ArcaneInventory) -> dict[str, str]:
+    return {
+        inventory.environment_name(env_id): f"could not be read: {reason}"
+        for env_id, reason in inventory.errors.items()
+    }
+
+
+def arcane_view(inventory: ArcaneInventory) -> dict:
+    """The parts of a dashboard section that come from the inventory."""
+    return {
+        "stacks": [project_row(entry, inventory) for entry in inventory.projects],
+        "containers": [container_row(e, c, inventory) for e, c in inventory.loose],
+        "environments": len(inventory.environments),
+        "environmentErrors": environment_errors(inventory),
+        "_roots": sorted(inventory.roots),
+    }
+
+
+# --- updates, as Arcane's own watcher found them --------------------------------
+
+
+def _short(digest) -> str:
+    return str(digest or "").removeprefix("sha256:")[:12]
+
+
+def image_verdict(image: str, info: dict | None) -> dict:
+    """Arcane's finding about one image, in the checker's words. Arcane
+    already asks the registries — with its own logins for the private ones —
+    so its answer is read rather than the question asked twice."""
+    if not info:
+        return {"image": image, "status": status.UNKNOWN,
+                "detail": "Arcane has not checked this image"}
+    if info.get("error"):
+        return {"image": image, "status": status.UNKNOWN,
+                "detail": f"Arcane could not check it: {info['error']}"}
+    if info.get("hasUpdate"):
+        current, latest = _short(info.get("currentDigest")), _short(info.get("latestDigest"))
+        newer = info.get("latestVersion")
+        found = f"running {current} · registry {latest}" if current and latest \
+            else f"{newer} is available" if newer else "a newer image is available"
+        return {"image": image, "status": status.UPDATE_AVAILABLE,
+                "detail": f"{found} — found by Arcane"}
+    return {"image": image, "status": status.UP_TO_DATE}
+
+
+def _project_verdicts(entry: ProjectEntry) -> list[dict]:
+    if not entry.containers:
+        return [{"image": image, "status": status.NOT_DEPLOYED,
+                 "detail": "the project is defined in Arcane but nothing of it is deployed"}
+                for image in _project_images(entry)]
+    by_ref = entry.project["updates"]
+    by_image = {c["Image"]: c["update"] for c in entry.containers if c["update"]}
+    return [image_verdict(image, by_ref.get(image) or by_image.get(image))
+            for image in _project_images(entry)]
+
+
+def arcane_check(inventory: ArcaneInventory) -> dict:
+    """The parts of an update-check result that come from the inventory."""
+    stacks = []
+    for entry in inventory.projects:
+        verdicts = _project_verdicts(entry)
+        stacks.append({
+            "id": entry.project["id"],
+            "name": entry.project["name"],
+            "images": verdicts,
+            "updatesAvailable": sum(1 for v in verdicts if v["status"] == status.UPDATE_AVAILABLE),
+            "_host": inventory.hosts.get(entry.environment_id, ""),
+            "_members": [c["Id"] for c in entry.containers],
+            "_dir": entry.project["path"],
+        })
+    containers = []
+    for environment_id, container in inventory.loose:
+        row = normalize_container(container, environment_id)
+        row.update(image_verdict(container["Image"], container["update"]))
+        row.update(
+            environment=inventory.environment_name(environment_id),
+            _host=inventory.hosts.get(environment_id, ""),
+            _labels=container["Labels"],
+        )
+        containers.append(row)
+    result = {"stacks": stacks, "containers": containers, "_roots": sorted(inventory.roots)}
+    if inventory.errors:
+        result["environmentErrors"] = {
+            inventory.environment_name(env_id): reason
+            for env_id, reason in inventory.errors.items()
+        }
+    return result

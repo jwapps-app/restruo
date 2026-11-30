@@ -8,13 +8,15 @@ rather than hours.
 
 ## What Restruo holds
 
-Restruo stores the credentials for each Portainer instance you add — an API token or a
-username/password — in `/data/instances.json` on its volume. They are:
+Restruo stores the credentials for each instance you add — for Portainer an API token or
+a username/password, for Arcane an API key — in `/data/instances.json` on its volume.
+They are:
 
 - written with `0600` permissions
 - never returned by the API (the instance list omits secrets)
 - never logged
-- used only to call the Portainer instance you entered them for
+- used only to call the instance you entered them for — a key saved for one kind of
+  manager is never sent to another, so changing an instance's kind asks for its key again
 
 Anyone with access to that volume, or to the container's filesystem, can read them.
 
@@ -29,6 +31,10 @@ internet, and it can redeploy every stack on every machine you connect to it.
 - **Scope the Portainer credential.** It has the full power of the account it belongs to.
   Prefer an API token over a password, and a least-privileged user if your Portainer
   edition supports RBAC.
+- **Give Arcane a read-only key.** Restruo only reads Arcane, so it needs nothing more.
+  Arcane's project listing includes each compose file and its `.env`; Restruo discards
+  them as they arrive and keeps image names and state only
+  ([what it reads](docs/arcane-api.md)).
 - `verify_tls: false` disables certificate verification for that instance. It exists
   because self-signed certs are common in home labs — prefer real certificates.
 

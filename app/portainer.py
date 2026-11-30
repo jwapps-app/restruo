@@ -254,6 +254,8 @@ def container_is_well_formed(container: dict) -> bool:
 
 
 class PortainerClient:
+    kind = "portainer"
+
     def __init__(self, instance, transport: httpx.AsyncBaseTransport | None = None):
         self.instance = instance
         self._auth_type = getattr(instance, "auth_type", "api_key")
@@ -279,7 +281,7 @@ class PortainerClient:
         return httpx.AsyncClient(
             base_url=self.instance.base_url,
             headers=self._headers,
-            timeout=timing.READ_TIMEOUT,
+            timeout=httpx.Timeout(timing.READ_TIMEOUT, connect=timing.CONNECT_TIMEOUT),
             transport=transport,
         )
 

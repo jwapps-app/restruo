@@ -8,9 +8,9 @@ Nothing here knows about HTTP requests.
 """
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from . import health, helper_runner, outcome
+from . import health, helper_runner, outcome, ownership
 from .errors import NotFound, PortainerError, Refused, UpstreamFailed, describe
 from .operations import (
     Job,
@@ -73,6 +73,8 @@ class ContainerTarget:
     # The reference it was created from, resolved past a moved tag.
     image: str
     stopped: bool
+    # Its compose labels, which say whose it is.
+    labels: dict = field(default_factory=dict, compare=False)
 
 
 async def find_container(client: PortainerClient, cid: str, endpoint_id: int) -> dict:
@@ -102,6 +104,7 @@ async def locate_container(
     return ContainerTarget(
         endpoint_id=endpoint_id, id=cid, name=container_name(container),
         image=image, stopped=health.is_stopped(container),
+        labels=dict(container.get("Labels") or {}),
     )
 
 
@@ -252,10 +255,20 @@ class Actions:
     """Everything a button does. `checker` is told when an update succeeded,
     so its badge clears without waiting for the next registry check."""
 
-    def __init__(self, ops: Operations, checker, helper_image: str):
+    def __init__(self, ops: Operations, checker, helper_image: str,
+                 owners: ownership.Ownership | None = None):
         self.ops = ops
         self.checker = checker
         self.helper_image = helper_image
+        self.owners = owners or ownership.Ownership()
+
+    def _refuse_anothers(self, target: ContainerTarget) -> None:
+        """A container another manager deployed is that manager's to change.
+        Everything here goes through Portainer, so what Arcane or Komodo owns
+        is refused — whatever the page offered."""
+        reason = ownership.may_act(self.owners.owner_of(target.labels), ownership.PORTAINER)
+        if reason:
+            raise Refused(f"“{target.name}” is not changed from here. {reason}")
 
     async def update_stack(self, client: PortainerClient, iid: int, stack: dict) -> Job:
         name = stack_name(stack)
@@ -303,6 +316,7 @@ class Actions:
         self, client: PortainerClient, iid: int, target: ContainerTarget
     ) -> Job:
         """Repull + recreate a standalone container."""
+        self._refuse_anothers(target)
         timed = Timed(target.name)
 
         def succeeded() -> None:
@@ -353,6 +367,7 @@ class Actions:
         self, client: PortainerClient, iid: int, target: ContainerTarget, running: bool
     ) -> dict:
         """Start or stop a standalone container."""
+        self._refuse_anothers(target)
         timed = Timed(target.name)
         if not running and is_self_critical_image(target.image):
             raise Refused(

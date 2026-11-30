@@ -96,6 +96,14 @@
     font-size: 12px; color: var(--muted); background: var(--badge-bg);
     border-radius: 6px; padding: 2px 7px; font-weight: 400; margin-left: 6px;
   }
+  /* Who deployed a row: the manager that may change it. */
+  .owner-tag {
+    font-size: 11px; border: 1px solid var(--border); color: var(--muted);
+    border-radius: 6px; padding: 1px 6px; font-weight: 400; margin-left: 6px; white-space: nowrap;
+  }
+  .owner-tag.manager { color: var(--text, inherit); }
+  .kind-tag { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .ro-note { font-size: 12px; color: var(--muted); cursor: help; border-bottom: 1px dotted var(--muted); }
   .unreachable-note { padding: 12px 16px; color: var(--err); border-top: 1px solid var(--border); font-size: 14px; }
   .result-msg { font-size: 12px; display: block; margin-top: 4px; max-width: 260px; overflow-wrap: anywhere; }
   .result-msg.ok { color: var(--ok); }
@@ -196,7 +204,7 @@
     <h1 id="title">Restruo <span>Portainer stack updater</span></h1>
   </div>
   <input id="search" type="search" placeholder="Filter stacks…">
-  <button id="settings-btn" title="Manage Portainer instances">⚙ Instances</button>
+  <button id="settings-btn" title="Manage the Portainer and Arcane instances Restruo reads">⚙ Instances</button>
   <button id="refresh" class="primary" title="Reload stacks and scan registries for updates">Refresh</button>
 </header>
 <main>
@@ -218,20 +226,26 @@
   </div>
   <div id="view-settings" style="display:none">
     <div class="settings-panel">
-      <h2>Portainer instances</h2>
+      <h2>Instances</h2>
       <div id="inst-list"><p class="count">Loading…</p></div>
       <h3 id="form-title">Add an instance</h3>
       <form id="inst-form" autocomplete="off">
         <label for="f-name">Name</label>
         <input type="text" id="f-name" required placeholder="NAS (prod)">
-        <label for="f-url">Portainer URL</label>
+        <label style="margin-top:12px">Manager</label>
+        <span class="radio"><input type="radio" name="instType" id="f-type-portainer" value="portainer" checked> Portainer</span>
+        <span class="radio"><input type="radio" name="instType" id="f-type-arcane" value="arcane"> Arcane <span class="kind-tag">(read-only for now)</span></span>
+        <label for="f-url" id="f-url-label">Portainer URL</label>
         <input type="url" id="f-url" required placeholder="https://192.168.1.20:9443">
-        <label style="margin-top:12px">Authentication</label>
-        <span class="radio"><input type="radio" name="authType" id="f-auth-key" value="api_key" checked> API token</span>
-        <span class="radio"><input type="radio" name="authType" id="f-auth-cred" value="credentials"> Username &amp; password</span>
+        <div id="auth-choice">
+          <label style="margin-top:12px">Authentication</label>
+          <span class="radio"><input type="radio" name="authType" id="f-auth-key" value="api_key" checked> API token</span>
+          <span class="radio"><input type="radio" name="authType" id="f-auth-cred" value="credentials"> Username &amp; password</span>
+        </div>
         <div id="auth-key-fields">
-          <label for="f-apikey">API token <span id="apikey-hint"></span></label>
+          <label for="f-apikey"><span id="apikey-label">API token</span> <span id="apikey-hint"></span></label>
           <input type="password" id="f-apikey" placeholder="ptr_…">
+          <p class="count" id="apikey-help" style="display:none">Create one in Arcane under System → API Keys. A read-only key is enough.</p>
         </div>
         <div id="auth-cred-fields" style="display:none">
           <label for="f-username">Username</label>
@@ -398,7 +412,7 @@
         updates: (info && info.updatesAvailable) || 0,
         unknown: checked.filter((i) => i.status === STATUS.UNKNOWN),
         down: s.stopped ? 1 : (s.downNames || []).length,
-        path: `/api/instances/${iid}/stacks/${s.id}`, query: "",
+        path: `/api/instances/${iid}/stacks/${encodeURIComponent(s.id)}`, query: "",
       };
     });
     const containers = (inst.containers || []).map((c) => {
@@ -476,7 +490,11 @@
   }
 
   function updateButton(e) {
-    // The server says which rows it will refuse; see app/dashboard.py.
+    // The server says which rows it will refuse; see app/dashboard.py and
+    // app/consolidate.py. A row that is another manager's to change, or
+    // that comes from a manager Restruo only reads, has no buttons at all.
+    if (e.row.readOnly)
+      return `<span class="ro-note" title="${esc(e.row.readOnlyReason || "")}">read-only</span>`;
     if (e.row.updateProtected)
       return '<button class="update-btn" disabled title="This stack runs Portainer or a Portainer agent — redeploying it would stop the container carrying the command, so it could never finish. Update it from that host.">Update</button>';
     const op = activeOp(e.key, "update");
@@ -490,6 +508,7 @@
   }
 
   function powerButton(e) {
+    if (e.row.readOnly) return "";
     const word = e.row.running ? "Stop" : "Start";
     // Stopping Portainer (or Restruo) through Portainer's own API would kill
     // the connection needed to start it again — the server refuses it too.
@@ -514,6 +533,15 @@
   // neither down nor out of date — but it IS unmonitored, and the Images
   // column that says so is hidden on phones. "local" and "private" are
   // inherent properties, not failures — only checks that actually broke count.
+  const MANAGER_OWNERS = ["portainer", "arcane", "komodo"];
+  const OWNER_TITLES = {
+    portainer: "Deployed by Portainer — only Portainer may redeploy or change it",
+    arcane: "Deployed by Arcane — only Arcane may redeploy or change it",
+    komodo: "Deployed by Komodo — only Komodo may redeploy or change it",
+    cli: "A compose project started by hand on the host; no manager owns it",
+    standalone: "A container on its own, not part of any compose project",
+  };
+
   function unknownBadge(e) {
     if (!e.unknown.length) return "";
     const why = e.unknown.map((i) => `${i.image}: ${i.detail || "could not check"}`).join("\n");
@@ -524,9 +552,16 @@
     const r = e.row;
     const isStack = e.kind === "stack";
     const envTag = multiEnv && r.environment
-      ? ` <span class="env-tag" title="Portainer environment">${esc(r.environment)}</span>` : "";
+      ? ` <span class="env-tag" title="The host it runs on">${esc(r.environment)}</span>` : "";
+    // Whose it is: the manager that deployed it, and so the only one that
+    // may change it.
+    const ownerTag = r.owner
+      ? ` <span class="owner-tag${MANAGER_OWNERS.includes(r.owner) ? " manager" : ""}" title="${esc(OWNER_TITLES[r.owner] || "")}">${esc(r.ownerLabel || r.owner)}</span>` : "";
     let downBadge = "";
-    if (isStack && r.stopped) downBadge = ' <span class="badge err">● stopped</span>';
+    // Defined, with nothing of it on the host: not down, just not there.
+    if (isStack && r.deployed === false)
+      downBadge = ` <span class="badge" title="${esc(r.managerStatus ? "Its manager says: " + r.managerStatus + ". " : "")}Its files exist, but nothing of it is deployed on the host.">○ not deployed</span>`;
+    else if (isStack && r.stopped) downBadge = ' <span class="badge err">● stopped</span>';
     else if (isStack && r.downNames && r.downNames.length)
       downBadge = ` <span class="badge err" title="${esc(r.downNames.join(", "))}">● ${r.downNames.length} down</span>`;
     else if (!isStack && r.down)
@@ -542,7 +577,7 @@
       : `<td class="when hide-sm"${r.down ? ' style="color:var(--err)"' : ""}>${esc(r.state)}</td>`;
     return `
           <tr>
-            <td><strong>${esc(e.name)}</strong>${envTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
+            <td><strong>${esc(e.name)}</strong>${envTag}${ownerTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
             <td class="hide-sm"><span class="type-tag">${type}</span></td>
             <td class="images hide-sm">${images}</td>
             ${when}
@@ -581,6 +616,15 @@
         ? '<span class="badge ok">● reachable</span>'
         : `<span class="badge err" title="${esc(inst.error)}">● unreachable</span>`;
 
+      const about = inst.instance;
+      const canAct = about.canAct !== false;
+      const kindTag = about.kindLabel
+        ? `<span class="kind-tag" title="${esc(about.warning || (canAct ? "" : "Restruo reads this manager and does not act through it yet"))}">${esc(about.kindLabel)}${about.version ? " " + esc(about.version) : ""}${canAct ? "" : " · read-only"}${about.warning ? " ⚠" : ""}</span>` : "";
+      // An answer that came too late for this page: shown, and said to be old.
+      const staleNote = inst.stale
+        ? `<div class="stack-body unreachable-note" style="color:var(--warn)">No fresh answer yet — this is what it said ${esc(String(inst.staleSeconds || 0))} s ago. It is still being asked.</div>` : "";
+      const versionNote = about.warning
+        ? `<div class="stack-body unreachable-note" style="color:var(--warn)">${esc(about.warning)}</div>` : "";
       const envErrors = Object.entries(inst.environmentErrors || {});
       const envNote = envErrors.length
         ? `<div class="stack-body unreachable-note">Could not read ${envErrors.length === 1 ? "an environment" : envErrors.length + " environments"} — what is shown for ${esc(envErrors.map(([n]) => n).join(", "))} is incomplete, not fine. ${esc(envErrors[0][1])}</div>`
@@ -613,15 +657,16 @@
         <div class="instance-header" role="button" tabindex="0" data-fk="${esc(String(iid))}|header" aria-expanded="${open}" aria-label="${esc(inst.instance.name)}: ${open ? "collapse" : "expand"}">
           <span class="caret" aria-hidden="true">▼</span>
           <h2>${esc(inst.instance.name)}</h2>
+          ${kindTag}
           <span class="count">${plural(inst.stacks.length, "stack")}${ctrCount ? ` · ${plural(ctrCount, "container")}` : ""}</span>
           ${downCount ? `<span class="badge err">● ${downCount} down</span>` : ""}
           ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
           ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
           ${badge}
-          ${inst.reachable ? `<button class="cleanup-btn" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : "Clean up"}</button>` : ""}
-          ${inst.reachable && all.length ?
+          ${inst.reachable && canAct ? `<button class="cleanup-btn" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : "Clean up"}</button>` : ""}
+          ${inst.reachable && canAct && all.length ?
             `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-all" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|all"${updatingAll ? " disabled" : ""}>${updatingAll ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
-        </div>${envNote}${body}`;
+        </div>${staleNote}${versionNote}${envNote}${body}`;
 
       const header = $(".instance-header", section);
       const toggle = (ev) => {
@@ -728,7 +773,7 @@
       const total = data.reduce((n, i) => n + i.stacks.length, 0);
       const down = data.filter((i) => !i.reachable).length;
       $("#status-stacks").textContent = data.length === 0
-        ? "No Portainer instances configured — click “⚙ Instances” to add your servers."
+        ? "No instances configured — click “⚙ Instances” to add your servers."
         : `${total} stacks across ${plural(data.length, "instance")}` +
           (down ? ` — ${plural(down, "instance")} unreachable` : "") +
           ` · updated ${new Date().toLocaleTimeString()}`;
@@ -785,7 +830,7 @@
   function scheduleRefresh() {
     clearTimeout(refreshTimer);
     if (!refreshBase) return;
-    if (data.some((i) => !i.reachable)) {
+    if (data.some((i) => !i.reachable || i.stale)) {
       // Cap at 30s: something that just came back shouldn't sit greyed out for
       // minutes because the backoff had grown to the full interval.
       retryDelay = Math.min(retryDelay ? retryDelay * 2 : 10, 30, refreshBase);
@@ -987,7 +1032,7 @@
     // its own warning.
     const filter = currentFilter();
     const flagged = entriesOf(inst).filter((e) =>
-      e.updates && matches(e, filter) && !isBusy(e.key) &&
+      e.updates && matches(e, filter) && !isBusy(e.key) && !e.row.readOnly &&
       !e.row.updateProtected && e.row.helper !== "portainer");
     if (!flagged.length) {
       await notice("All up to date", `Nothing on “${inst.instance.name}” has an update available.`);
@@ -1050,14 +1095,26 @@
     else { refresh(); loadUpdates(); }
   }
 
+  function typeSelected() {
+    return $("#f-type-arcane").checked ? "arcane" : "portainer";
+  }
+
   function authTypeSelected() {
-    return $("#f-auth-cred").checked ? "credentials" : "api_key";
+    // Arcane signs in with an API key and nothing else.
+    return typeSelected() === "portainer" && $("#f-auth-cred").checked ? "credentials" : "api_key";
   }
 
   function syncAuthFields() {
+    const arcane = typeSelected() === "arcane";
     const cred = authTypeSelected() === "credentials";
+    $("#auth-choice").style.display = arcane ? "none" : "";
     $("#auth-key-fields").style.display = cred ? "none" : "";
     $("#auth-cred-fields").style.display = cred ? "" : "none";
+    $("#f-url-label").textContent = arcane ? "Arcane URL" : "Portainer URL";
+    $("#f-url").placeholder = arcane ? "http://192.168.1.20:3552" : "https://192.168.1.20:9443";
+    $("#apikey-label").textContent = arcane ? "API key" : "API token";
+    $("#f-apikey").placeholder = arcane ? "arc_…" : "ptr_…";
+    $("#apikey-help").style.display = arcane ? "" : "none";
   }
 
   function fillForm(rec) {
@@ -1068,6 +1125,7 @@
     $("#f-name").value = rec ? rec.name : "";
     $("#f-url").value = rec ? rec.baseUrl : "";
     $("#f-verify").checked = rec ? rec.verifyTls : true;
+    ($("#f-type-" + (rec && rec.type === "arcane" ? "arcane" : "portainer"))).checked = true;
     ($("#f-auth-" + (rec && rec.authType === "credentials" ? "cred" : "key"))).checked = true;
     $("#f-apikey").value = "";
     $("#f-username").value = rec && rec.username ? rec.username : "";
@@ -1083,6 +1141,7 @@
   function formBody() {
     return {
       name: $("#f-name").value.trim(),
+      type: typeSelected(),
       baseUrl: $("#f-url").value.trim(),
       verifyTls: $("#f-verify").checked,
       authType: authTypeSelected(),
@@ -1102,7 +1161,7 @@
     try {
       const insts = await api("/api/instances");
       if (!insts.length) {
-        list.innerHTML = '<p class="count">No instances yet — add your first Portainer below.</p>';
+        list.innerHTML = '<p class="count">No instances yet — add your first Portainer or Arcane below.</p>';
         return;
       }
       // This order is the dashboard's order.
@@ -1115,7 +1174,8 @@
               ${n === insts.length - 1 ? "disabled" : ""} title="Move down" aria-label="Move down">▼</button>
           </span>
           <span class="inst-name">${esc(i.name)}</span>
-          <span class="type-tag">${i.authType === "credentials" ? "user/pass" : "API token"}</span>
+          <span class="type-tag" title="${esc(i.warning || "")}">${i.type === "arcane" ? "Arcane" : "Portainer"}${i.version ? " " + esc(i.version) : ""}${i.warning ? " ⚠" : ""}</span>
+          <span class="type-tag">${i.authType === "credentials" ? "user/pass" : i.type === "arcane" ? "API key" : "API token"}</span>
           ${i.reachable ? '<span class="badge ok">● reachable</span>'
             : `<span class="badge err" title="${esc(i.error)}">● unreachable</span>`}
           <span class="inst-url">${esc(i.baseUrl)}${i.verifyTls ? "" : " · TLS not verified"}</span>
@@ -1137,7 +1197,7 @@
       list.querySelectorAll(".inst-del").forEach((btn) =>
         btn.addEventListener("click", async () => {
           const yes = await confirmModal(`Delete “${btn.dataset.name}”?`,
-            "Restruo will forget this Portainer instance and its credentials. Nothing on the machine itself is touched.");
+            "Restruo will forget this instance and its credentials. Nothing on the machine itself is touched.");
           if (!yes) return;
           try {
             await api(`/api/instances/${btn.dataset.id}`, { method: "DELETE" });
@@ -1178,7 +1238,7 @@
     try {
       const qs = editingId === null ? "" : `?id=${editingId}`;
       const tested = await api(`/api/instances/test${qs}`, { method: "POST", body: formBody() });
-      if (tested.ok) formMsg(`✅ Connected — ${plural(tested.endpoints, "environment")} found.`, true);
+      if (tested.ok) formMsg(`✅ Connected${tested.version ? " to " + tested.version : ""} — ${plural(tested.endpoints, "environment")} found.${tested.warning ? " ⚠ " + tested.warning : ""}`, true);
       else formMsg(`❌ ${tested.error || "Connection failed"}`, false);
     } catch (err) {
       formMsg(`❌ ${err.message}`, false);
@@ -1187,7 +1247,7 @@
     btn.textContent = "Test connection";
   });
 
-  document.querySelectorAll('input[name="authType"]').forEach((radio) =>
+  document.querySelectorAll('input[name="authType"], input[name="instType"]').forEach((radio) =>
     radio.addEventListener("change", syncAuthFields));
   $("#f-cancel").addEventListener("click", () => fillForm(null));
   $("#settings-btn").addEventListener("click", () => showSettings(true));

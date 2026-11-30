@@ -22,3 +22,13 @@ def test_a_quick_answer_is_quicker_than_a_proxy_gives_up():
 def test_the_page_is_told_how_long_to_wait(client):
     config = client.get("/api/ui-config", auth=("admin", "hunter2")).json()
     assert config["jobWaitSeconds"] == timing.PAGE_JOB_WAIT_SECONDS
+
+
+def test_a_page_never_waits_twice_for_the_same_dead_instance():
+    # A dead host costs a connect timeout; the page gives it a little longer
+    # than that and no more.
+    assert timing.CONNECT_TIMEOUT < timing.INSTANCE_WAIT_SECONDS <= 5
+    # What arrives late is still news when the page asks again…
+    assert timing.LATE_ANSWER_FRESH_SECONDS > timing.PAGE_RETRY_SECONDS
+    # …and an instance that failed is remembered past that next ask.
+    assert timing.UNREACHABLE_MEMORY_SECONDS > timing.PAGE_RETRY_SECONDS

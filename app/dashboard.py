@@ -4,6 +4,10 @@ Everything the page needs to decide how a row looks and what its buttons do
 is computed here and sent as a field: whether it can be stopped, whether it
 needs the helper, whether it is stopped, whether it is Restruo itself. The
 page renders those; it never matches on image names or state words.
+
+These are a Portainer's rows. Another kind of manager (app/arcane.py) sends
+rows of the same shape, and consolidate.py adds to every row, whoever sent
+it, who owns it and whether it may be acted on from where it is shown.
 """
 
 import logging
@@ -11,6 +15,7 @@ import logging
 from . import health
 from .errors import describe
 from .inventory import Inventory, StackEntry, read_inventory
+from .ownership import PORTAINER
 from .portainer import (
     STACK_INACTIVE,
     PortainerClient,
@@ -46,6 +51,10 @@ def stack_row(entry: StackEntry, inventory: Inventory) -> dict:
     row["updateProtected"] = any(cannot_recreate_image(i) for i in images)
     # Updating this one restarts the dashboard itself.
     row["isSelf"] = any(is_restruo_image(i) for i in images)
+    # For consolidate.py: Portainer lists a stack because it deployed it.
+    row["_owner"] = PORTAINER
+    row["_host"] = inventory.hosts.get(endpoint_id, "")
+    row["_members"] = [c.get("Id") for c in entry.containers]
     return row
 
 
@@ -60,6 +69,9 @@ def container_row(endpoint_id: int, container: dict, inventory: Inventory) -> di
     row["helper"] = helper_kind(image)
     row["selfCritical"] = is_self_critical_image(image)
     row["isSelf"] = is_restruo_image(image)
+    # For consolidate.py: whose it is follows from where it was deployed from.
+    row["_host"] = inventory.hosts.get(endpoint_id, "")
+    row["_labels"] = container.get("Labels") or {}
     return row
 
 
