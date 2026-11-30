@@ -187,8 +187,10 @@ rather than your account password, with `smtp.gmail.com`, port `587`, STARTTLS.
 ## More than one manager
 
 An instance is a Portainer or an [Arcane](https://getarcane.app) manager — choose which
-when you add it. For Arcane, create an API key under *System → API Keys* (a read-only one
-is enough) and give Restruo the manager's address, e.g. `http://192.168.1.20:3552`.
+when you add it. For Arcane, create an API key under *System → API Keys* and give Restruo
+the manager's address, e.g. `http://192.168.1.20:3552`. Restruo only reads — environments,
+projects, containers and Docker info — so the key needs permission to view those and
+nothing more.
 
 **Arcane is read-only for now.** Restruo lists its projects, their state and the updates
 Arcane has found, and sends it nothing but `GET` requests; its rows have no buttons.
