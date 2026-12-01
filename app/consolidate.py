@@ -20,8 +20,10 @@ are a list of {"instance", "stacks", "containers"} whose rows carry
     _labels    a container's compose labels
     _owner     an owner that needs no working out (a Portainer stack)
 
-Those are internal and are stripped before anything is returned. The input
-is never modified: a section can be shown again from memory.
+Those are internal and are stripped before anything is returned; a row
+leaves with its `host` instead, since that name is what anything kept about
+a container across managers is filed under (expected.py). The input is
+never modified: a section can be shown again from memory.
 """
 
 import copy
@@ -99,6 +101,7 @@ def consolidate(sections: list[dict], ownership: Ownership) -> list[dict]:
                     continue
                 reason = READ_ONLY_KINDS.get(kind) or may_act(row["owner"], kind)
                 row["ownerLabel"] = LABELS.get(row["owner"], row["owner"])
+                row["host"] = str(row.get("_host") or "").strip()
                 row["readOnly"] = bool(reason)
                 if reason:
                     row["readOnlyReason"] = reason

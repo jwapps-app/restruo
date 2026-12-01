@@ -109,6 +109,11 @@
   .result-msg.ok { color: var(--ok); }
   .result-msg.err { color: var(--err); }
   .greyed { opacity: .45; }
+  /* Stopped, and marked as meant to be: there, but not asking for attention. */
+  .badge.rest { color: var(--muted); }
+  tr.resting td:not(:last-child) { opacity: .5; }
+  .more-btn { margin-left: 6px; padding: 7px 9px; color: var(--muted); }
+  .more-btn.on { color: var(--accent); border-color: var(--accent); }
   .spinner {
     display: inline-block; width: 12px; height: 12px; margin-right: 6px;
     border: 2px solid currentColor; border-top-color: transparent;
@@ -191,6 +196,7 @@
     td:first-child { overflow-wrap: anywhere; }
     td:last-child { white-space: nowrap; }
     .update-btn, .update-all-btn, .cleanup-btn { padding: 6px 10px; }
+    .more-btn { padding: 6px 8px; }
     header { padding: 10px 12px; gap: 8px; }
     .instance-header { padding: 10px 12px; gap: 8px; }
     .result-msg { max-width: 140px; white-space: normal; }
@@ -415,19 +421,23 @@
         images: s.images, checked,
         updates: (info && info.updatesAvailable) || 0,
         unknown: checked.filter((i) => i.status === STATUS.UNKNOWN),
-        down: s.stopped ? 1 : (s.downNames || []).length,
+        // The server has already left out what is stopped and meant to be.
+        down: s.stopped ? (s.stoppedAsExpected ? 0 : 1) : (s.downNames || []).length,
         path: `/api/instances/${iid}/stacks/${encodeURIComponent(s.id)}`, query: where(s),
       };
     });
     const containers = (inst.containers || []).map((c) => {
       const info = updateInfoForCtr(iid, c.id, c.endpointId);
+      // Stopped, and marked as meant to be (app/expected.py): what the check
+      // found is still shown, but nothing about it is flagged or counted.
+      const quiet = !!c.stoppedAsExpected;
       const checked = info
-        ? [{ image: c.image, status: info.status, detail: info.detail, rebuild: info.rebuild }] : [];
+        ? [{ image: c.image, status: info.status, detail: info.detail, rebuild: info.rebuild, quiet }] : [];
       return {
         kind: "container", key: `${iid}:c:${c.endpointId ?? ""}:${c.id}`, iid, name: c.name, row: c, ...via,
         images: [c.image], checked,
-        updates: info && info.status === STATUS.UPDATE ? 1 : 0,
-        unknown: checked.filter((i) => i.status === STATUS.UNKNOWN),
+        updates: !quiet && info && info.status === STATUS.UPDATE ? 1 : 0,
+        unknown: quiet ? [] : checked.filter((i) => i.status === STATUS.UNKNOWN),
         down: c.down ? 1 : 0,
         path: `/api/instances/${iid}/containers/${c.id}`,
         query: where(c),
@@ -478,6 +488,8 @@
   // --- drawing ---------------------------------------------------------------
 
   function imgLine(img) {
+    if (img.status === STATUS.UPDATE && img.quiet)
+      return `<span class="img-line" title="${esc((img.detail || "A newer image is available from the registry") + " — not flagged, because this container is expected to be stopped")}">${esc(img.image)} <span class="img-note">newer image available</span></span>`;
     if (img.status === STATUS.UPDATE)
       return `<span class="img-line upd" title="${esc(img.detail || "A newer image is available from the registry")}">⬆ ${esc(img.image)} <span class="img-note">${img.rebuild ? "new build" : "new version"}</span></span>`;
     if (img.status === STATUS.PINNED)
@@ -526,6 +538,24 @@
       data-key="${esc(e.key)}" data-fk="${esc(e.key)}|power"${op || isBusy(e.key) ? " disabled" : ""}>${label}</button>`;
   }
 
+  // Opens the choice of which containers are meant to sit stopped. Every
+  // container row has it — whoever owns the container, since it changes how
+  // Restruo shows it and nothing on the host — and a stack has it when one of
+  // its containers is down or already marked.
+  function moreButton(e) {
+    const r = e.row;
+    if (!r.host) return "";  // a host that cannot be named has nothing to file a mark under
+    const isStack = e.kind === "stack";
+    const members = r.members || [];
+    if (isStack && !members.some((m) => m.down || m.expectStopped)) return "";
+    const on = isStack ? members.some((m) => m.expectStopped) : r.expectStopped;
+    const title = isStack ? "Choose which of its containers are expected to be stopped"
+      : on ? "Marked as expected to be stopped — click to change"
+      : "Mark this container as expected to be stopped";
+    return `<button class="more-btn${on ? " on" : ""}" data-act="expect" data-key="${esc(e.key)}"
+      data-fk="${esc(e.key)}|expect" title="${title}" aria-label="${title}">⋯</button>`;
+  }
+
   function resultMessage(e) {
     const op = ops.get(e.key);
     if (!op || !op.message) return '<span class="result-msg"></span>';
@@ -565,11 +595,20 @@
     // Defined, with nothing of it on the host: not down, just not there.
     if (isStack && r.deployed === false)
       downBadge = ` <span class="badge" title="${esc(r.managerStatus ? "Its manager says: " + r.managerStatus + ". " : "")}Its files exist, but nothing of it is deployed on the host.">○ not deployed</span>`;
+    else if (isStack && r.stopped && r.stoppedAsExpected)
+      downBadge = ' <span class="badge rest" title="Every container of it is marked as expected to be stopped">○ stopped (expected)</span>';
     else if (isStack && r.stopped) downBadge = ' <span class="badge err">● stopped</span>';
     else if (isStack && r.downNames && r.downNames.length)
       downBadge = ` <span class="badge err" title="${esc(r.downNames.join(", "))}">● ${r.downNames.length} down</span>`;
+    else if (!isStack && r.stoppedAsExpected)
+      downBadge = ` <span class="badge rest" title="${esc(r.statusText || r.state)} — marked as expected to be stopped">○ stopped (expected)</span>`;
     else if (!isStack && r.down)
       downBadge = ` <span class="badge err" title="${esc(r.statusText || r.state)}">● down</span>`;
+    // Containers of a running stack that are stopped as they are meant to be:
+    // said, beside whatever is really down, and not counted with it.
+    const resting = isStack && !r.stopped ? (r.expectedStoppedNames || []) : [];
+    if (resting.length)
+      downBadge += ` <span class="badge rest" title="${esc(resting.join(", "))} — marked as expected to be stopped">○ ${resting.length} stopped (expected)</span>`;
     const updBadge = !e.updates ? ""
       : isStack ? ` <span class="badge upd">⬆ ${plural(e.updates, "update")}</span>`
       : ' <span class="badge upd">⬆ update</span>';
@@ -580,7 +619,7 @@
       ? `<td class="when hide-sm">${fmtWhen(r.updatedAt)}</td>`
       : `<td class="when hide-sm"${r.down ? ' style="color:var(--err)"' : ""}>${esc(r.state)}</td>`;
     return `
-          <tr>
+          <tr${r.stoppedAsExpected ? ' class="resting"' : ""}>
             <td><strong>${esc(e.name)}</strong>${envTag}${ownerTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
             <td class="hide-sm"><span class="type-tag">${type}</span></td>
             <td class="images hide-sm">${images}</td>
@@ -588,6 +627,7 @@
             <td>
               ${updateButton(e)}
               ${powerButton(e)}
+              ${moreButton(e)}
               ${resultMessage(e)}
             </td>
           </tr>`;
@@ -987,6 +1027,35 @@
     await notice(title, summary);
   }
 
+  // Which containers are meant to sit stopped. A mark is kept by host and
+  // container name (app/expected.py), so it outlives the container being
+  // recreated. A container row offers its one container; a stack, each of its own.
+  async function chooseExpected(entry) {
+    const r = entry.row;
+    const isStack = entry.kind === "stack";
+    const listed = isStack ? (r.members || [])
+      : [{ name: r.name, state: r.state, expectStopped: r.expectStopped }];
+    const boxes = listed.map((m, n) => `
+      <label class="chk"><input type="checkbox" id="ex-${n}"${m.expectStopped ? " checked" : ""}>
+        <span>${isStack ? `${esc(m.name)} <span class="img-note">${esc(m.state || "")}</span>` : "Expected to be stopped"}</span></label>`).join("");
+    const text = isStack
+      ? `On ${r.host}. Tick the containers that are meant to sit stopped. A ticked one that is stopped is not counted as down. The stack's updates are flagged as usual.`
+      : `On ${r.host}. While it is stopped it is shown greyed out as “stopped (expected)” instead of down, and an update for it is neither flagged nor emailed. Whenever it runs, it is shown as usual.`;
+    const answer = await confirmModal(isStack ? `Containers of “${entry.name}”` : `“${entry.name}”`,
+      text, { okText: "Save", extraHtml: boxes });
+    if (!answer.confirmed) return;
+    const changed = listed.filter((m, n) => !!m.expectStopped !== !!answer.checks[`ex-${n}`]);
+    if (!changed.length) return;
+    try {
+      for (const m of changed)
+        await api("/api/expected-stopped",
+          { method: "POST", body: { host: r.host, name: m.name, expected: !m.expectStopped } });
+    } catch (err) {
+      if (err.status !== 401) await notice("Could not save that", err.message);
+    }
+    refresh();
+  }
+
   // Every confirmation says which machine, and which manager will do it.
   function whereAndWhose(entry) {
     const host = entry.row.environment ? `On ${entry.row.environment}, through` : "Through";
@@ -1103,7 +1172,8 @@
     }
     const entry = findEntry(btn.dataset.key);
     if (!entry) return;
-    if (act === "update") confirmUpdate(entry);
+    if (act === "expect") chooseExpected(entry);
+    else if (act === "update") confirmUpdate(entry);
     else confirmPower(entry, act);
   });
 

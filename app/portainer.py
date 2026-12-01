@@ -908,6 +908,16 @@ def normalize_container(container: dict, endpoint_id: int) -> dict:
     }
 
 
+def stack_member(container: dict) -> dict:
+    """One of a stack's containers, as far as the dashboard needs it: enough
+    to say which of them are down, and to mark one as meant to be stopped."""
+    return {
+        "name": container_name(container),
+        "state": container.get("State", ""),
+        "down": container_is_down(container),
+    }
+
+
 def normalize_stack(stack: dict, images: list[str]) -> dict:
     """Shape a raw Portainer stack object for the dashboard API."""
     return {

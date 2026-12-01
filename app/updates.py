@@ -48,6 +48,7 @@ class UpdateChecker:
         notifiers: list[Notifier] | None = None,
         state_path: Path | None = None,
         owners: Ownership | None = None,
+        expected=None,
     ):
         # get_clients: callable returning [(instance_id, client), ...], so the
         # checker always sees the current set of managed instances.
@@ -55,6 +56,9 @@ class UpdateChecker:
         # Who owns what, so a container two managers can see is reported —
         # and mailed about — once.
         self.owners = owners or Ownership()
+        # Containers marked as meant to sit stopped (expected.py). One that
+        # is stopped when a check runs is not announced.
+        self.expected = expected
         # settings is config.updates: which tags float, whether version tags
         # are checked too, and how often a scheduled check runs.
         self.floating_tags = set(settings.floating_tags)
@@ -541,6 +545,10 @@ class UpdateChecker:
                         ))
             for container in instance_result.get("containers", []):
                 if container["status"] != STATUS_UPDATE_AVAILABLE:
+                    continue
+                if self.expected is not None and self.expected.stopped_as_expected(container):
+                    # Left out of the record too, so it is announced should
+                    # it later be found running, or no longer marked.
                     continue
                 # Container ids are only unique within one host. Machines cloned
                 # from a template share them, so the environment is part of the

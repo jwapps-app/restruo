@@ -27,6 +27,7 @@ from .portainer import (
     is_self_critical_image,
     normalize_container,
     normalize_stack,
+    stack_member,
 )
 
 logger = logging.getLogger("restruo.dashboard")
@@ -40,6 +41,7 @@ def stack_row(entry: StackEntry, inventory: Inventory) -> dict:
     row = normalize_stack(stack, entry.images)
     row["containersTotal"] = len(entry.containers)
     row["downNames"] = [container_name(c) for c in entry.containers if container_is_down(c)]
+    row["members"] = [stack_member(c) for c in entry.containers]
     # Unknown is not the same as fine.
     row["unchecked"] = endpoint_id not in inventory.containers
     row["environment"] = inventory.environments.get(endpoint_id, "")

@@ -34,6 +34,7 @@ from .portainer import (
     is_restruo_image,
     networks_safe_to_remove,
     normalize_container,
+    stack_member,
 )
 
 logger = logging.getLogger("restruo.arcane")
@@ -609,6 +610,7 @@ def project_row(entry: ProjectEntry, inventory: ArcaneInventory) -> dict:
         "updatedAt": _epoch(project["updatedAt"]),
         "containersTotal": len(own),
         "downNames": [] if stopped else [container_name(c) for c in own if container_is_down(c)],
+        "members": [stack_member(c) for c in own],
         "unchecked": False,
         "environment": inventory.environment_name(entry.environment_id),
         "deployed": deployed,

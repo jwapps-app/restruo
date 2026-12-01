@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBasicCredentials
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from . import auth, timing
 from .actions import Actions
@@ -25,6 +25,7 @@ from .backends import backend_for, client_for, kind_of
 from .config import AppConfig, load_config
 from .consolidate import consolidate
 from .errors import Refused, describe
+from .expected import MAX_NAME_LENGTH, ExpectedStopped
 from .gather import Gatherer
 from .helper_runner import default_helper_image
 from .instances import ClientManager, InstanceRecord, InstanceStore, destination
@@ -96,6 +97,9 @@ async def lifespan(app: FastAPI):
         for path in paths:
             app.state.owners.learn(owner, path)
     app.state.gatherer = Gatherer()
+    # Containers someone has said are meant to sit stopped, kept beside the
+    # instance list.
+    app.state.expected = ExpectedStopped(store.path.parent / "expected_stopped.json")
 
     app.state.registry = RegistryClient(credentials={
         host: (creds.split(":", 1)[0], creds.split(":", 1)[1])
@@ -108,6 +112,7 @@ async def lifespan(app: FastAPI):
         notifiers=build_notifiers(config),
         state_path=store.path.parent / "notified.json",
         owners=app.state.owners,
+        expected=app.state.expected,
     )
     # What is running right now, and the jobs that outlived their request.
     app.state.ops = Operations()
@@ -418,11 +423,44 @@ async def test_instance(request: Request, body: InstanceInput, id: int | None = 
 async def list_all_stacks(request: Request):
     """Every instance's section. Each is asked at once and none is waited for
     long (gather.py); what two managers both see is then shown once, under
-    its owner (consolidate.py)."""
+    its owner (consolidate.py), and a container marked as meant to be stopped
+    is not called down for being so (expected.py)."""
     sections = await request.app.state.gatherer.sections(
         [(iid, backend_for(client)) for iid, client in _manager(request).items()]
     )
-    return consolidate(sections, request.app.state.owners)
+    return request.app.state.expected.apply(consolidate(sections, request.app.state.owners))
+
+
+# --- containers meant to sit stopped -------------------------------------------
+
+
+class ExpectedStoppedInput(BaseModel):
+    # The host by its own name, as every row carries it, and the container by
+    # name: an id would not survive the container being recreated.
+    host: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
+    name: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
+    expected: bool
+
+
+@app.get("/api/expected-stopped", dependencies=[Depends(require_auth)])
+async def list_expected_stopped(request: Request):
+    return request.app.state.expected.list()
+
+
+@app.post("/api/expected-stopped", dependencies=[Depends(require_auth)])
+async def set_expected_stopped(request: Request, body: ExpectedStoppedInput):
+    """Mark a container as meant to sit stopped, or take the mark away. It
+    changes how the container is shown and nothing on the host."""
+    marks: ExpectedStopped = request.app.state.expected
+    try:
+        await marks.set(body.host, body.name, body.expected)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save that: {describe(exc)}")
+    _audit(request, "%s container %r on host %r as expected to be stopped",
+           "marked" if body.expected else "unmarked", body.name.strip(), body.host.strip())
+    return marks.list()
 
 
 # --- actions --------------------------------------------------------------------

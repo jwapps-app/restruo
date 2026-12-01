@@ -23,7 +23,8 @@ separately.
   Pinned tags (`postgres:16`) are deliberately left alone. **Update all** then touches
   only the flagged items.
 - **Red dot for trouble** — containers that are stopped, or running but failing their
-  healthcheck.
+  healthcheck. A container that is *meant* to sit stopped can be
+  [marked as such](#containers-that-are-meant-to-be-stopped), and is then left out of it.
 - **Start / stop** per stack and container, so you can bring something back without
   logging into that machine's Portainer.
 - **Cleans up after itself**: prune the leftover images your `:latest` updates leave
@@ -39,7 +40,8 @@ separately.
   shown once and labelled with whoever manages it — see
   [More than one manager](#more-than-one-manager).
 
-Stateless apart from its instance list: Portainer stays the source of truth for stacks.
+Stateless apart from its instance list and a few display preferences: Portainer stays
+the source of truth for stacks.
 Built and tested against Portainer 2.x (Community Edition) and Arcane 3.
 
 ## Quick start
@@ -247,6 +249,32 @@ left out. And an instance that does not answer costs the page about four seconds
 it gets a card saying so, the others are drawn without waiting for it, and it fills in
 when it responds. While it is down it is not waited for again.
 
+## Containers that are meant to be stopped
+
+Some containers are stopped by design: a helper its application starts and stops for
+itself (Nextcloud AIO's `nextcloud-aio-domaincheck`), a job that runs and exits. Shown as
+they are, they look like something is wrong.
+
+Every container row has a **⋯** button. Tick **Expected to be stopped** there, and while
+that container is stopped it is shown greyed out as **stopped (expected)**: not red, not
+counted in any "down" total, and an update for it is neither flagged, included in
+**Update all**, nor emailed. Whenever it is running it is shown, counted and announced
+like any other container — and so is one that is restarting or failing its healthcheck,
+which is not what "meant to be stopped" covers. Untick it in the same place to undo it.
+
+A stack shows the same **⋯** when one of its containers is down or already marked, with a
+tick box for each of its containers. A marked one that is stopped comes off the stack's
+"down" count and is listed beside it as stopped (expected). The stack's own updates are
+flagged as before: its images are the stack's, and redeploying it is how they are kept
+current.
+
+A mark is the host's name and the container's name, never the container's id, so it
+holds when the container is recreated or updated, and whichever manager is showing it —
+it carries over when a host moves from Portainer to Arcane. Marks are kept in
+`expected_stopped.json` beside the instance list on the data volume, so they outlive
+restarts and redeploys. Marking changes how Restruo shows a container and nothing on the
+host.
+
 ## Updating Portainer and its agents
 
 Portainer cannot recreate these two itself. It relays every command for an agent
@@ -335,7 +363,9 @@ API docs routes.
 | PUT | `/api/instances/{iid}` | Edit an instance (blank secret = keep existing) |
 | DELETE | `/api/instances/{iid}` | Remove an instance |
 | POST | `/api/instances/test` | Test a connection without saving |
-| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`) and `readOnly` |
+| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`), `readOnly`, and its `host` |
+| GET | `/api/expected-stopped` | The containers marked as meant to be stopped: `[{host, name}]` |
+| POST | `/api/expected-stopped` | Mark one, or unmark it: `{"host": …, "name": …, "expected": true}`. `host` is a row's `host` |
 | POST | `/api/instances/{iid}/stacks/{sid}/update` | Repull + redeploy one stack |
 | POST | `/api/instances/{iid}/stacks/{sid}/start`, `/stop` | Start or stop a stack |
 | POST | `/api/instances/{iid}/containers/{cid}/update?endpointId=` | Repull + recreate one container. `endpointId` is required: ids are unique per host, and cloned hosts share them |

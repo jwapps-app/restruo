@@ -30,6 +30,7 @@ def test_identical_rows_notify_once_each_not_once_per_duplicate():
     checker = UpdateChecker.__new__(UpdateChecker)
     checker._notified = set()
     checker._state_path = None
+    checker.expected = None
     checker.notifiers = []
     checker.results = [{
         "instance": {"id": 5, "name": "Proxmox"},
