@@ -32,6 +32,40 @@ MANIFEST_ACCEPT = ", ".join(
 )
 
 _CHALLENGE_FIELD_RE = re.compile(r'(\w+)="([^"]*)"')
+_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+# A Docker engine names its CPU the kernel's way; images and registries use
+# Go's names, with the ARM generation as a separate "variant".
+_ARCHITECTURES = {
+    "x86_64": ("amd64", ""), "amd64": ("amd64", ""),
+    "aarch64": ("arm64", ""), "arm64": ("arm64", ""),
+    "armv7l": ("arm", "v7"), "armv6l": ("arm", "v6"), "arm": ("arm", ""),
+    "i386": ("386", ""), "i686": ("386", ""), "386": ("386", ""),
+    "ppc64le": ("ppc64le", ""), "s390x": ("s390x", ""), "riscv64": ("riscv64", ""),
+}
+
+
+@dataclass(frozen=True)
+class Platform:
+    """What a host runs: the one image in a multi-platform tag it would use."""
+    os: str
+    architecture: str
+    variant: str = ""
+
+
+def platform_of(os_name, architecture, variant="") -> Platform | None:
+    """The platform a Docker engine (info: OSType, Architecture) or an image
+    (inspect: Os, Architecture, Variant) says it is; None when it does not say
+    or names a CPU this does not know."""
+    known = _ARCHITECTURES.get(str(architecture or "").lower())
+    if not os_name or known is None:
+        return None
+    arch, implied = known
+    return Platform(str(os_name).lower(), arch, str(variant or "") or implied)
+
+
+def is_digest(value) -> bool:
+    return isinstance(value, str) and bool(_DIGEST_RE.fullmatch(value))
 
 
 @dataclass(frozen=True)
@@ -131,15 +165,17 @@ class RegistryClient:
         # Docker Hub's registry API lives on a different host than its name.
         return "registry-1.docker.io" if ref.registry == "docker.io" else ref.registry
 
-    async def get_remote_digest(self, ref: ImageRef) -> str:
+    async def _manifest(self, method: str, ref: ImageRef, reference: str) -> httpx.Response:
+        """Ask for a manifest by tag or digest, logging in if the registry
+        wants a token first."""
         host = self._api_host(ref)
-        url = f"https://{host}/v2/{ref.repository}/manifests/{ref.tag}"
+        url = f"https://{host}/v2/{ref.repository}/manifests/{reference}"
         headers = {"Accept": MANIFEST_ACCEPT}
 
         token = self._tokens.get((host, ref.repository))
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        response = await self._client.head(url, headers=headers)
+        response = await self._client.request(method, url, headers=headers)
 
         if response.status_code == 401:
             challenge = response.headers.get("www-authenticate", "")
@@ -148,7 +184,59 @@ class RegistryClient:
                 self._tokens.pop(next(iter(self._tokens)))  # oldest first
             self._tokens[(host, ref.repository)] = token
             headers["Authorization"] = f"Bearer {token}"
-            response = await self._client.head(url, headers=headers)
+            response = await self._client.request(method, url, headers=headers)
+        return response
+
+    async def get_platform_digest(self, ref: ImageRef, reference: str, platform: Platform) -> str:
+        """The digest of the one image `reference` holds for `platform`.
+
+        A tag on a multi-platform image points at an index: a list of images,
+        one per platform, plus attestations. The index is republished whenever
+        any entry changes, so its digest moves even when the image a given
+        host would run is byte-for-byte the same. This looks inside.
+        `reference` is the ref's tag or a sha256 digest; a single-platform
+        manifest is its own answer.
+        """
+        if reference != ref.tag and not is_digest(reference):
+            raise RegistryError(f"not a tag or digest of {ref.repository}: {reference[:80]!r}")
+        host = self._api_host(ref)
+        response = await self._manifest("GET", ref, reference)
+        if response.status_code != 200:
+            raise RegistryError(
+                f"{host} returned {response.status_code} for {ref.repository}@{reference[:19]}",
+                status_code=response.status_code,
+            )
+        try:
+            body = response.json()
+        except ValueError:
+            raise RegistryError(f"{host} returned no manifest for {ref.repository}@{reference[:19]}")
+        entries = body.get("manifests") if isinstance(body, dict) else None
+        if not isinstance(entries, list):
+            digest = response.headers.get("docker-content-digest") or \
+                (reference if is_digest(reference) else "")
+            if not digest:
+                raise RegistryError(f"{host} returned no digest for {ref.repository}:{reference}")
+            return digest
+        same_cpu = [
+            e for e in entries
+            if isinstance(e, dict) and isinstance(e.get("platform"), dict)
+            and e["platform"].get("os") == platform.os
+            and e["platform"].get("architecture") == platform.architecture
+            and is_digest(e.get("digest"))
+        ]
+        # arm64 is "v8" to some publishers and unmarked to others: an exact
+        # variant wins, and a lone candidate is taken as it is.
+        exact = [e for e in same_cpu if (e["platform"].get("variant") or "") == platform.variant]
+        chosen = exact or (same_cpu if len(same_cpu) == 1 else [])
+        if not chosen:
+            raise RegistryError(
+                f"{ref.repository}@{reference[:19]} has no image for "
+                f"{platform.os}/{platform.architecture}")
+        return chosen[0]["digest"]
+
+    async def get_remote_digest(self, ref: ImageRef) -> str:
+        host = self._api_host(ref)
+        response = await self._manifest("HEAD", ref, ref.tag)
 
         if response.status_code != 200:
             raise RegistryError(

@@ -21,7 +21,7 @@ from .inventory import StackEntry, read_inventory
 from .notifiers import Notifier, UpdateEvent
 from .ownership import PORTAINER, Ownership
 from .portainer import PortainerClient, normalize_container, profiled_images, stack_env
-from .registry import RegistryClient, parse_image_ref
+from .registry import Platform, RegistryClient, parse_image_ref, platform_of
 
 logger = logging.getLogger("restruo.updates")
 
@@ -32,6 +32,11 @@ STATUS_UNKNOWN = status.UNKNOWN
 STATUS_LOCAL = status.LOCAL
 STATUS_PRIVATE = status.PRIVATE
 STATUS_NOT_DEPLOYED = status.NOT_DEPLOYED
+
+# A multi-platform tag was republished, and the image this host runs did not
+# change: there is nothing to pull that would replace a container.
+REPUBLISHED = ("The tag was republished, but its image for this host is the one "
+               "already running — nothing to update")
 
 
 class UpdateChecker:
@@ -69,6 +74,94 @@ class UpdateChecker:
         # many stacks/instances — ask each registry and docker engine once.
         self._remote_tasks: dict = {}
         self._inspect_tasks: dict = {}
+        self._platform_tasks: dict = {}
+
+    async def _platform_digest(self, ref, reference: str, platform: Platform) -> str:
+        key = (ref.registry, ref.repository, reference, platform)
+        task = self._platform_tasks.get(key)
+        if task is None:
+            task = asyncio.ensure_future(
+                self.registry.get_platform_digest(ref, reference, platform))
+            self._platform_tasks[key] = task
+        return await task
+
+    async def _same_image(self, ref, running: list[set[str]], platform: Platform | None) -> bool:
+        """Whether every running image is, for this host's platform, the image
+        the registry's tag holds now — so that a "newer" tag is only an index
+        republished around the same image, and pulling it replaces nothing.
+
+        `running` is one set of digests per image in use; an image counts when
+        any of its digests leads to the registry's image. Anything that cannot
+        be looked up says no: a real update is never hidden by a failed lookup.
+        """
+        if platform is None or not running or not all(running):
+            return False
+        try:
+            latest = await self._remote_digest(ref)
+            wanted = await self._platform_digest(ref, latest, platform)
+        except Exception:
+            return False
+
+        async def leads_there(digest: str) -> bool:
+            if digest == latest:
+                return True
+            try:
+                return await self._platform_digest(ref, digest, platform) == wanted
+            except Exception:
+                return False
+
+        for digests in running:
+            found = await asyncio.gather(*(leads_there(d) for d in sorted(digests)))
+            if not any(found):
+                return False
+        return True
+
+    async def _image_platform(self, client: PortainerClient, endpoint_id: int, image: str):
+        """The platform of an image on the host, which is the host's own."""
+        try:
+            info = await self._image_info(client, endpoint_id, image)
+        except Exception:
+            return None
+        return platform_of(info.get("Os"), info.get("Architecture"), info.get("Variant"))
+
+    async def confirm_arcane(self, client, result: dict) -> None:
+        """Take a second look at the updates Arcane reports (see
+        arcane.second_look) and keep the ones that change this host's image.
+        Arcane's finding stands wherever the registry cannot settle it."""
+        platforms: dict = {}
+        semaphore = asyncio.Semaphore(6)
+
+        async def platform(environment_id):
+            task = platforms.get(environment_id)
+            if task is None:
+                task = asyncio.ensure_future(client.docker_platform(environment_id))
+                platforms[environment_id] = task
+            try:
+                return await task
+            except Exception:
+                return None
+
+        async def settle(verdict: dict, hint: dict, environment_id) -> None:
+            ref = parse_image_ref(hint["ref"])
+            if ref is None or ref.pinned_digest:
+                return
+            async with semaphore:
+                same = await self._same_image(
+                    ref, [set(hint["running"])], await platform(environment_id))
+            if same:
+                verdict.update(status=STATUS_UP_TO_DATE, detail=REPUBLISHED)
+
+        jobs = []
+        for stack in result.get("stacks", []):
+            for index, hint in (stack.get("_verify") or {}).items():
+                jobs.append(settle(stack["images"][index], hint, stack.get("_environment")))
+        for container in result.get("containers", []):
+            if container.get("_verify"):
+                jobs.append(settle(container, container["_verify"], container.get("_environment")))
+        await asyncio.gather(*jobs)
+        for stack in result.get("stacks", []):
+            stack["updatesAvailable"] = sum(
+                1 for image in stack["images"] if image["status"] == STATUS_UPDATE_AVAILABLE)
 
     async def _remote_digest(self, ref) -> str:
         key = (ref.registry, ref.repository, ref.tag)
@@ -209,6 +302,12 @@ class UpdateChecker:
             except Exception:
                 pass
             if tag_id and running_ids and tag_id not in running_ids:
+                # With Docker's containerd image store an image's id is its
+                # index digest, so a republished index is "another image"
+                # even when what runs is unchanged.
+                if await self._same_image(ref, [{i} for i in running_ids],
+                                          await self._image_platform(client, endpoint_id, raw)):
+                    return {"image": raw, "status": STATUS_UP_TO_DATE, "detail": REPUBLISHED}
                 running_short = ", ".join(
                     sorted(i.removeprefix("sha256:")[:12] for i in running_ids)
                 )
@@ -242,6 +341,13 @@ class UpdateChecker:
                   if per_image else ({"tag"} if remote_digest not in local_digests else set()))
         if not behind:
             return {"image": raw, "status": STATUS_UP_TO_DATE}
+        # The tag's digest differs. On a multi-platform image that may be the
+        # index alone: look at the image this host runs before calling it.
+        groups = [per_image[i] for i in sorted(behind)] if per_image else [local_digests]
+        sample = sorted(behind)[0] if per_image else raw
+        if await self._same_image(ref, groups,
+                                  await self._image_platform(client, endpoint_id, sample)):
+            return {"image": raw, "status": STATUS_UP_TO_DATE, "detail": REPUBLISHED}
         # Show both digests so a stuck badge is diagnosable from the tooltip.
         shown = ({d for i in behind for d in per_image[i]} if per_image else local_digests)
         local_short = ", ".join(sorted(d.removeprefix("sha256:")[:12] for d in shown)) or "no digest"
@@ -395,6 +501,7 @@ class UpdateChecker:
             self.checking = True
             self._remote_tasks = {}
             self._inspect_tasks = {}
+            self._platform_tasks = {}
             try:
                 found = await asyncio.gather(*(
                     backend_for(client).check(iid, self)

@@ -28,6 +28,7 @@ from . import status, timing
 from .errors import ArcaneError, describe
 from .health import container_is_down, is_stopped
 from .ownership import PROJECT_LABEL, SWARM_STACK_LABEL, WORKING_DIR_LABEL
+from .registry import Platform, is_digest, platform_of
 from .portainer import (
     container_name,
     is_restruo_image,
@@ -246,11 +247,19 @@ class ArcaneClient:
         )
         return [c for c in map(_container, raws) if c is not None]
 
+    async def _docker_info(self, environment_id: str) -> dict:
+        body = await self._get(f"/agents/{environment_id}/system/docker/info")
+        return body.get("data") if isinstance(body.get("data"), dict) else body
+
     async def docker_hostname(self, environment_id: str) -> str:
         """The host's own name, from its Docker engine."""
-        body = await self._get(f"/agents/{environment_id}/system/docker/info")
-        info = body.get("data") if isinstance(body.get("data"), dict) else body
-        return str(info.get("Name") or "")
+        return str((await self._docker_info(environment_id)).get("Name") or "")
+
+    async def docker_platform(self, environment_id: str) -> Platform | None:
+        """Which image of a multi-platform tag this host runs; None when its
+        engine does not say."""
+        info = await self._docker_info(environment_id)
+        return platform_of(info.get("OSType"), info.get("Architecture"))
 
 
     # --- changing things -------------------------------------------------------
@@ -671,22 +680,58 @@ def image_verdict(image: str, info: dict | None) -> dict:
     return {"image": image, "status": status.UP_TO_DATE}
 
 
-def _project_verdicts(entry: ProjectEntry) -> list[dict]:
+def second_look(image: str, info: dict | None, containers: list[dict],
+                by_ref: dict | None = None) -> dict | None:
+    """What it takes to check an update Arcane reports against the registry:
+    the reference to ask about, and the digests that are running. None when
+    Arcane reports no update, or there is nothing to ask with.
+
+    Arcane compares whole tags. On a multi-platform image that is the index,
+    which is republished when any platform's image changes, so "update" can
+    mean "an image this host would never run was rebuilt". Whether this
+    host's image changed is settled by UpdateChecker.confirm_arcane.
+
+    A container whose tag has since been pulled onto another image is listed
+    by id, not name; its name is the reference Arcane tracks that digest under.
+    """
+    if not info or info.get("error") or not info.get("hasUpdate"):
+        return None
+    running = {c["ImageID"] for c in containers if c["Image"] == image and is_digest(c["ImageID"])}
+    if is_digest(info.get("currentDigest")):
+        running.add(info["currentDigest"])
+    ref = image
+    if is_digest(image):
+        ref = next((name for name, known in (by_ref or {}).items()
+                    if known and not is_digest(name) and known.get("currentDigest") in running), "")
+    if not ref or not running:
+        return None
+    return {"ref": ref, "running": sorted(running)}
+
+
+def _project_verdicts(entry: ProjectEntry) -> tuple[list[dict], dict[int, dict]]:
+    """Arcane's finding for each image of a project, and for the ones it
+    calls updates, what a second look at them needs (by position)."""
     if not entry.containers:
         return [{"image": image, "status": status.NOT_DEPLOYED,
                  "detail": "the project is defined in Arcane but nothing of it is deployed"}
-                for image in _project_images(entry)]
+                for image in _project_images(entry)], {}
     by_ref = entry.project["updates"]
     by_image = {c["Image"]: c["update"] for c in entry.containers if c["update"]}
-    return [image_verdict(image, by_ref.get(image) or by_image.get(image))
-            for image in _project_images(entry)]
+    verdicts, verify = [], {}
+    for index, image in enumerate(_project_images(entry)):
+        info = by_ref.get(image) or by_image.get(image)
+        verdicts.append(image_verdict(image, info))
+        hint = second_look(image, info, entry.containers, by_ref)
+        if hint:
+            verify[index] = hint
+    return verdicts, verify
 
 
 def arcane_check(inventory: ArcaneInventory) -> dict:
     """The parts of an update-check result that come from the inventory."""
     stacks = []
     for entry in inventory.projects:
-        verdicts = _project_verdicts(entry)
+        verdicts, verify = _project_verdicts(entry)
         stacks.append({
             "id": entry.project["id"],
             "name": entry.project["name"],
@@ -695,6 +740,8 @@ def arcane_check(inventory: ArcaneInventory) -> dict:
             "_host": inventory.hosts.get(entry.environment_id, ""),
             "_members": [c["Id"] for c in entry.containers],
             "_dir": entry.project["path"],
+            "_environment": entry.environment_id,
+            "_verify": verify,
         })
     containers = []
     for environment_id, container in inventory.loose:
@@ -704,6 +751,8 @@ def arcane_check(inventory: ArcaneInventory) -> dict:
             environment=inventory.environment_name(environment_id),
             _host=inventory.hosts.get(environment_id, ""),
             _labels=container["Labels"],
+            _environment=environment_id,
+            _verify=second_look(container["Image"], container["update"], [container]),
         )
         containers.append(row)
     result = {"stacks": stacks, "containers": containers, "_roots": sorted(inventory.roots)}

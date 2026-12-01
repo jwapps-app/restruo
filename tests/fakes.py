@@ -118,6 +118,8 @@ class FakeArcaneServer:
         self.projects: dict[str, list[dict]] = {}
         self.containers: dict[str, list[dict]] = {}
         self.docker_names: dict[str, str] = {}
+        # More of what a host's Docker engine says about itself (OSType, Architecture).
+        self.docker_info: dict[str, dict] = {}
         self.failing: dict[str, tuple[int, str]] = {}   # path prefix -> (status, detail)
         self.requests: list[str] = []
         self.methods: set[str] = set()
@@ -243,7 +245,8 @@ class FakeArcaneServer:
                 return page(self.containers[env_id])
             if what == "system/docker/info":
                 return httpx.Response(200, json={"Name": self.docker_names.get(env_id, ""),
-                                                 "ID": "engine"})
+                                                 "ID": "engine",
+                                                 **self.docker_info.get(env_id, {})})
             if what == "networks":
                 return page(self.networks.get(env_id, []))
             if what == "volumes":

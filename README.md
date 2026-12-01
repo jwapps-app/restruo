@@ -149,6 +149,14 @@ performs as a rolling service update.
 - The comparison uses the digest of the image the container is *actually running*, not
   what the local tag points at — those drift apart when something re-pulls a tag without
   recreating the container.
+- A different digest is only an update if the image *this host* runs changed. A tag on a
+  multi-platform image points at an index, one image per platform, and the index is
+  republished whenever any of them is rebuilt. Before calling it an update, Restruo looks
+  inside both indexes and compares the image for the host's own platform; when it is the
+  same one, the row reads up to date ("the tag was republished") instead of an update that
+  pulling could never apply. This is done for what Arcane reports too, since Arcane
+  compares whole tags. A lookup that fails never hides an update: it is then reported as
+  before.
 - Works anonymously against Docker Hub, ghcr.io, lscr.io and other v2 registries. An
   image with no repo digest was never pulled from a registry (built on the box, or made
   by the NAS itself) and is labelled **local** — there is nothing to compare it to. The

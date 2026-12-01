@@ -136,6 +136,9 @@ class ArcaneBackend(Backend):
         inventory = await self._read(result, {})
         if inventory is not None:
             result.update(arcane.arcane_check(inventory))
+            # Arcane judges a tag as a whole; whether the image this host
+            # runs changed is looked up before anything is called an update.
+            await checker.confirm_arcane(self.client, result)
         return result
 
 
