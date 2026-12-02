@@ -28,12 +28,13 @@ from .consolidate import consolidate
 from .errors import Refused, describe
 from .expected import MAX_NAME_LENGTH, ExpectedStopped
 from .gather import Gatherer
+from .handsoff import HandsOff
 from .helper_runner import default_helper_image
 from .instances import ClientManager, InstanceRecord, InstanceStore, destination
 from .managed import MAX_URL_LENGTH, ManagedApps
 from .notifiers import EmailNotifier, UpdateEvent, build_notifiers, compose_body
 from .operations import Job, Operations
-from .ownership import ARCANE, PORTAINER, Ownership
+from .ownership import ARCANE, PORTAINER, PROJECT_LABEL, SWARM_STACK_LABEL, Ownership
 from .registry import RegistryClient
 from .updates import UpdateChecker
 
@@ -106,6 +107,9 @@ async def lifespan(app: FastAPI):
     # Containers someone has said are meant to sit stopped, kept beside the
     # instance list.
     app.state.expected = ExpectedStopped(store.path.parent / "expected_stopped.json")
+    # …and the stacks and containers someone has said are not to be changed
+    # from here at all.
+    app.state.hands_off = HandsOff(store.path.parent / "hands_off.json")
 
     app.state.registry = RegistryClient(credentials={
         host: (creds.split(":", 1)[0], creds.split(":", 1)[1])
@@ -119,6 +123,7 @@ async def lifespan(app: FastAPI):
         state_path=store.path.parent / "notified.json",
         owners=app.state.owners,
         expected=app.state.expected,
+        hands_off=app.state.hands_off,
     )
     # What is running right now, and the jobs that outlived their request.
     app.state.ops = Operations()
@@ -429,12 +434,15 @@ async def test_instance(request: Request, body: InstanceInput, id: int | None = 
 async def list_all_stacks(request: Request):
     """Every instance's section. Each is asked at once and none is waited for
     long (gather.py); what two managers both see is then shown once, under
-    its owner (consolidate.py), and a container marked as meant to be stopped
-    is not called down for being so (expected.py)."""
-    sections = await request.app.state.gatherer.sections(
+    its owner (consolidate.py), what is marked hands off loses its buttons
+    (handsoff.py), and a container marked as meant to be stopped is not
+    called down for being so (expected.py)."""
+    state = request.app.state
+    sections = await state.gatherer.sections(
         [(iid, backend_for(client)) for iid, client in _manager(request).items()]
     )
-    return request.app.state.expected.apply(consolidate(sections, request.app.state.owners))
+    shown = state.hands_off.apply(consolidate(sections, state.owners), state.managed)
+    return state.expected.apply(shown)
 
 
 # --- containers meant to sit stopped -------------------------------------------
@@ -501,6 +509,80 @@ async def set_managed_app_url(request: Request, body: ManagedUrlInput):
     return managed.list()
 
 
+# --- what is not to be changed from here ---------------------------------------
+
+
+class HandsOffInput(BaseModel):
+    host: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
+    kind: str = Field(pattern="^(stack|container)$")
+    name: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
+    on: bool
+    # The application it is really managed in, if one of managed.py's.
+    app: str = Field(default="", max_length=MAX_NAME_LENGTH)
+
+
+@app.get("/api/hands-off", dependencies=[Depends(require_auth)])
+async def list_hands_off(request: Request):
+    return request.app.state.hands_off.list()
+
+
+@app.post("/api/hands-off", dependencies=[Depends(require_auth)])
+async def set_hands_off(request: Request, body: HandsOffInput):
+    """Mark a stack or a container as not to be changed from here, or take
+    the mark away. Nothing on the host changes either way."""
+    marks: HandsOff = request.app.state.hands_off
+    if body.on and body.app.strip() and request.app.state.managed.get(body.app) is None:
+        raise HTTPException(status_code=422, detail="No such application.")
+    try:
+        await marks.set(body.host, body.kind, body.name, body.on, body.app)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save that: {describe(exc)}")
+    _audit(request, "%s %s %r on host %r as hands off", "marked" if body.on else "unmarked",
+           body.kind, body.name.strip(), body.host.strip())
+    return marks.list()
+
+
+def _where(target):
+    """The environment an action's target is on, whichever manager's it is:
+    a Portainer stack is a dict, everything else says so by one name or the other."""
+    if isinstance(target, dict):
+        return target.get("EndpointId")
+    return getattr(target, "environment_id", None) or getattr(target, "endpoint_id", None)
+
+
+async def _refuse_hands_off(request: Request, client, target, kind: str, name: str, verb: str,
+                            labels: dict | None = None) -> None:
+    """Refuse to change what is marked hands off (handsoff.py), whatever the
+    page sent: a marked stack, a marked container, or a container of a
+    marked stack. Which machine the target is on is only asked when
+    something of that name is marked at all — and when it cannot then be
+    told, the answer is no."""
+    marks: HandsOff = request.app.state.hands_off
+    wanted = [(kind, name)]
+    project = (labels or {}).get(PROJECT_LABEL) or (labels or {}).get(SWARM_STACK_LABEL)
+    if kind == "container" and project:
+        wanted.append(("stack", project))
+    wanted = [(k, n) for k, n in wanted if marks.named(k, n)]
+    if not wanted:
+        return
+    try:
+        host = await backend_for(client).host_of(_where(target))
+    except Exception as exc:
+        logger.info("Could not tell which host %r is on: %s", name, describe(exc))
+        host = ""
+    for marked_kind, marked_name in wanted:
+        if host and not marks.marked(host, marked_kind, marked_name):
+            continue
+        _audit(request, "refused to %s %s %r: marked hands off", verb, kind, name)
+        whose = "It" if (marked_kind, marked_name) == (kind, name) else f"Its stack “{marked_name}”"
+        on = f"is marked as hands off on {host}" if host else \
+            "may be the one marked as hands off — which machine this is could not be told just now"
+        raise Refused(f"“{name}” is not changed from here. {whose} {on}. "
+                      "Untick “Hands off” under ⋯ first if this is meant.")
+
+
 # --- actions --------------------------------------------------------------------
 
 
@@ -514,6 +596,7 @@ async def update_stack(request: Request, iid: int, sid: str, endpointId: str | N
     client = _get_client(request, iid)
     acts = _actions(request, client)
     stack = await acts.find_stack(client, sid, endpointId)
+    await _refuse_hands_off(request, client, stack, "stack", acts.label(stack), "update")
     _audit(request, "update stack %r on instance %d", acts.label(stack), iid)
     return _job_response(await acts.update_stack(client, iid, stack))
 
@@ -522,6 +605,7 @@ async def _set_stack_state(request: Request, iid: int, sid: str, endpoint_id, ac
     client = _get_client(request, iid)
     acts = _actions(request, client)
     stack = await acts.find_stack(client, sid, endpoint_id)
+    await _refuse_hands_off(request, client, stack, "stack", acts.label(stack), action)
     _audit(request, "%s stack %r on instance %d", action, acts.label(stack), iid)
     return _result_response(
         await acts.set_stack_state(client, iid, stack, running=action == "start")
@@ -546,6 +630,8 @@ async def update_container(request: Request, iid: int, cid: str, endpointId: str
     client = _get_client(request, iid)
     acts = _actions(request, client)
     target = await acts.find_container(client, cid, endpointId)
+    await _refuse_hands_off(request, client, target, "container", target.name, "update",
+                            target.labels)
     _audit(request, "update container %r (%s) on instance %d env %s",
            target.name, target.image, iid, endpointId)
     return _job_response(await acts.update_container(client, iid, target))
@@ -557,6 +643,8 @@ async def _set_container_state(
     client = _get_client(request, iid)
     acts = _actions(request, client)
     target = await acts.find_container(client, cid, endpoint_id)
+    await _refuse_hands_off(request, client, target, "container", target.name, action,
+                            target.labels)
     _audit(request, "%s container %r on instance %d env %s",
            action, target.name, iid, endpoint_id)
     return _result_response(

@@ -49,6 +49,7 @@ class UpdateChecker:
         state_path: Path | None = None,
         owners: Ownership | None = None,
         expected=None,
+        hands_off=None,
     ):
         # get_clients: callable returning [(instance_id, client), ...], so the
         # checker always sees the current set of managed instances.
@@ -59,6 +60,9 @@ class UpdateChecker:
         # Containers marked as meant to sit stopped (expected.py). One that
         # is stopped when a check runs is not announced.
         self.expected = expected
+        # Stacks and containers marked as not to be changed from here
+        # (handsoff.py): an update for one is found and not announced.
+        self.hands_off = hands_off
         # settings is config.updates: which tags float, whether version tags
         # are checked too, and how often a scheduled check runs.
         self.floating_tags = set(settings.floating_tags)
@@ -532,6 +536,10 @@ class UpdateChecker:
                 continue  # not seen this time — says nothing about its updates
             observed.add(iid)
             for stack in instance_result["stacks"]:
+                if self.hands_off is not None and self.hands_off.of_row(stack, "stack"):
+                    # Not to be updated from here, so not announced from here;
+                    # and left out of the record, so it is once the mark goes.
+                    continue
                 for image in stack["images"]:
                     if image["status"] != STATUS_UPDATE_AVAILABLE:
                         continue
@@ -550,6 +558,8 @@ class UpdateChecker:
                     # An application's own container (managed.py) is updated
                     # by that application and never from here, so a mail
                     # about it could only invite what must not be done.
+                    continue
+                if self.hands_off is not None and self.hands_off.of_row(container, "container"):
                     continue
                 if self.expected is not None and self.expected.stopped_as_expected(container):
                     # Left out of the record too, so it is announced should

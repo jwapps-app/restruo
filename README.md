@@ -34,6 +34,9 @@ separately.
   never removed.
 - **Leaves alone what manages itself**: the containers of an application that runs its
   own, such as Nextcloud AIO, are [shown and never acted on](#applications-that-manage-their-own-containers).
+- **Hands off, when you say so**: any stack or container can be
+  [marked as not to be changed from Restruo](#hands-off) — still shown, never updated,
+  stopped or started.
 - **Installs as a web app.** Add it to your phone's home screen; a 30-day session means a
   force-closed app reopens signed in.
 - Instances are added from a settings page — no config files, no restarts.
@@ -300,21 +303,50 @@ what its containers' names start with, or both:
 The file is read when Restruo starts. A container that a manager deployed is never
 matched by such a rule, whatever it is called: it is that manager's.
 
+## Hands off
+
+Some things should be watched and never touched from a dashboard: a stack another tool
+really looks after, a database that must not be bounced by a stray click, something you
+are holding back on purpose. Nextcloud AIO's master container is the case this was made
+for — a manager deployed it, so it has buttons, and yet AIO is what updates it.
+
+Every row has a **⋯** button. Tick **Hands off** there and that stack or container:
+
+- is still shown exactly as it is — its state, whether it is down, what it runs — with a
+  `hands off` tag;
+- has no Update, Stop or Start, and is left out of **Update all**;
+- is refused by the server whatever it is sent. For a stack that covers each of its
+  containers too;
+- has a newer image noted on the row as text, and not flagged, counted or emailed.
+
+If it is hands off because an [application](#applications-that-manage-their-own-containers)
+looks after it, choose that application in the same place, and the row carries its
+**Manage in …** link in place of the buttons.
+
+Untick it to undo it. This guards against a slip; it is not a lock on anything. The
+manager that deployed the stack can still change it in its own interface, and Restruo's
+[Clean up](#cleaning-up) treats it as it did before.
+
+A mark is the host's name, whether it is a stack or a container, and its name — so it
+holds when the thing is recreated or updated, and whichever manager is showing it. Marks
+are kept in `hands_off.json` beside the instance list on the data volume. If the server
+cannot tell which machine a request is for at the moment it arrives, and something of
+that name is marked on any machine, it refuses.
+
 ## Containers that are meant to be stopped
 
 Some containers are stopped by design: a helper its application starts and stops for
 itself (Nextcloud AIO's `nextcloud-aio-domaincheck`), a job that runs and exits. Shown as
 they are, they look like something is wrong.
 
-Every container row has a **⋯** button. Tick **Expected to be stopped** there, and while
+Every row has a **⋯** button. On a container's, tick **Expected to be stopped**, and while
 that container is stopped it is shown greyed out as **stopped (expected)**: not red, not
 counted in any "down" total, and an update for it is neither flagged, included in
 **Update all**, nor emailed. Whenever it is running it is shown, counted and announced
 like any other container — and so is one that is restarting or failing its healthcheck,
 which is not what "meant to be stopped" covers. Untick it in the same place to undo it.
 
-A stack shows the same **⋯** when one of its containers is down or already marked, with a
-tick box for each of its containers. A marked one that is stopped comes off the stack's
+A stack's **⋯** has a tick box for each of its containers. A marked one that is stopped comes off the stack's
 "down" count and is listed beside it as stopped (expected). The stack's own updates are
 flagged as before: its images are the stack's, and redeploying it is how they are kept
 current.
@@ -445,7 +477,9 @@ API docs routes.
 | PUT | `/api/instances/{iid}` | Edit an instance (blank secret = keep existing) |
 | DELETE | `/api/instances/{iid}` | Remove an instance |
 | POST | `/api/instances/test` | Test a connection without saving |
-| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`, or `app` with `managedBy: {id, name, url}`), `readOnly`, and its `host` |
+| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`, or `app` with `managedBy: {id, name, url}`), `readOnly`, `handsOff`, and its `host` |
+| GET | `/api/hands-off` | What is marked as not to be changed from here: `[{host, kind, name, app}]` |
+| POST | `/api/hands-off` | Mark a stack or container, or unmark it: `{"host": …, "kind": "stack"\|"container", "name": …, "on": true, "app": ""}`. `app` is optionally a managed application's id |
 | GET | `/api/managed-apps` | The applications whose containers are theirs alone to change, and where each is managed: `{apps, urls}` |
 | POST | `/api/managed-apps/url` | Say where one is managed on a host: `{"app": "nextcloud-aio", "host": …, "url": "https://…"}`. A blank `url` forgets it |
 | GET | `/api/expected-stopped` | The containers marked as meant to be stopped: `[{host, name}]` |

@@ -108,7 +108,7 @@
   .manage-link { font-size: 13px; white-space: nowrap; color: var(--accent); text-decoration: none; }
   .manage-link:hover { text-decoration: underline; }
   .modal-field { display: block; margin-top: 14px; font-size: 13px; color: var(--muted); }
-  .modal-field input {
+  .modal-field input, .modal-field select {
     display: block; width: 100%; box-sizing: border-box; margin-top: 6px; padding: 8px 10px;
     font: inherit; color: var(--text, inherit); background: var(--bg); border: 1px solid var(--border);
     border-radius: 8px;
@@ -424,12 +424,15 @@
     const where = (r) => r.endpointId == null ? "" : `?endpointId=${encodeURIComponent(r.endpointId)}`;
     const stacks = inst.stacks.map((s) => {
       const info = updateInfoFor(iid, s.id);
-      const checked = (info && info.images) || [];
+      // Marked hands off (app/handsoff.py): what the check found is shown,
+      // and nothing about it is flagged, counted or acted on.
+      const locked = !!s.handsOff;
+      const checked = ((info && info.images) || []).map((i) => locked ? { ...i, quiet: "locked" } : i);
       return {
         kind: "stack", key: `${iid}:s:${s.endpointId ?? ""}:${s.id}`, iid, name: s.name, row: s, ...via,
         images: s.images, checked,
-        updates: (info && info.updatesAvailable) || 0,
-        unknown: checked.filter((i) => i.status === STATUS.UNKNOWN),
+        updates: locked ? 0 : (info && info.updatesAvailable) || 0,
+        unknown: locked ? [] : checked.filter((i) => i.status === STATUS.UNKNOWN),
         // The server has already left out what is stopped and meant to be.
         down: s.stopped ? (s.stoppedAsExpected ? 0 : 1) : (s.downNames || []).length,
         path: `/api/instances/${iid}/stacks/${encodeURIComponent(s.id)}`, query: where(s),
@@ -441,7 +444,7 @@
       // application's own container, which only that application updates
       // (app/managed.py): what the check found is still shown, but nothing
       // about it is flagged or counted, and nothing here acts on it.
-      const quiet = c.managedBy ? "app" : c.stoppedAsExpected ? "expected" : "";
+      const quiet = c.managedBy ? "app" : c.handsOff ? "locked" : c.stoppedAsExpected ? "expected" : "";
       const checked = info
         ? [{ image: c.image, status: info.status, detail: info.detail, rebuild: info.rebuild, quiet,
              by: c.managedBy ? c.managedBy.name : "" }] : [];
@@ -504,6 +507,7 @@
     if (img.status === STATUS.UPDATE && img.quiet) {
       const why = img.quiet === "app"
         ? ` — ${img.by} updates its own containers, so this is updated from ${img.by} and never from here`
+        : img.quiet === "locked" ? " — not flagged, because this is marked as hands off"
         : " — not flagged, because this container is expected to be stopped";
       return `<span class="img-line" title="${esc((img.detail || "A newer image is available from the registry") + why)}">${esc(img.image)} <span class="img-note">newer image available</span></span>`;
     }
@@ -528,7 +532,8 @@
     // that comes from a manager Restruo only reads, has no buttons at all.
     // An application's own container: where it is changed instead, when
     // that has been said (the ⋯ beside it is where it is said).
-    const by = e.row.managedBy;
+    // …or a row marked hands off that says which application looks after it.
+    const by = e.row.managedBy || e.row.manageIn;
     if (by && safeUrl(by.url))
       return `<a class="manage-link" href="${esc(by.url)}" target="_blank" rel="noopener noreferrer" title="${esc(e.row.readOnlyReason || "")}">Manage in ${esc(by.name)} ↗</a>`;
     if (e.row.readOnly)
@@ -560,10 +565,9 @@
       data-key="${esc(e.key)}" data-fk="${esc(e.key)}|power"${op || isBusy(e.key) ? " disabled" : ""}>${label}</button>`;
   }
 
-  // Opens the choice of which containers are meant to sit stopped. Every
-  // container row has it — whoever owns the container, since it changes how
-  // Restruo shows it and nothing on the host — and a stack has it when one of
-  // its containers is down or already marked.
+  // Opens what can be said about a row: which containers are meant to sit
+  // stopped, and whether it is hands off. Every row has it — whoever owns
+  // it, since it changes what Restruo shows and offers and nothing on the host.
   // Only ever a link a browser follows: the address was typed in by someone.
   const safeUrl = (url) => /^https?:\/\//i.test(url || "");
 
@@ -572,12 +576,13 @@
     if (!r.host) return "";  // a host that cannot be named has nothing to file a mark under
     const isStack = e.kind === "stack";
     const members = r.members || [];
-    if (isStack && !members.some((m) => m.down || m.expectStopped)) return "";
-    const on = isStack ? members.some((m) => m.expectStopped) : r.expectStopped;
-    const title = isStack ? "Choose which of its containers are expected to be stopped"
-      : on ? "Marked as expected to be stopped — click to change"
+    const resting = isStack ? members.some((m) => m.expectStopped) : r.expectStopped;
+    const on = resting || r.handsOff;
+    const title = r.handsOff ? "Marked as hands off — click to change"
+      : resting ? "Marked as expected to be stopped — click to change"
       : r.managedBy ? `Mark this container as expected to be stopped, or say where ${r.managedBy.name} is managed`
-      : "Mark this container as expected to be stopped";
+      : isStack ? "Mark this stack as hands off, or say which of its containers are expected to be stopped"
+      : "Mark this container as hands off, or as expected to be stopped";
     return `<button class="more-btn${on ? " on" : ""}" data-act="expect" data-key="${esc(e.key)}"
       data-fk="${esc(e.key)}|expect" title="${title}" aria-label="${title}">⋯</button>`;
   }
@@ -617,6 +622,9 @@
     // may change it.
     const ownerTag = r.owner
       ? ` <span class="owner-tag${MANAGER_OWNERS.includes(r.owner) || r.managedBy ? " manager" : ""}" title="${esc(r.managedBy ? r.readOnlyReason || "" : OWNER_TITLES[r.owner] || "")}">${esc(r.ownerLabel || r.owner)}</span>` : "";
+    // Marked as not to be changed from here (app/handsoff.py).
+    const lockTag = r.handsOff
+      ? ` <span class="badge rest" title="${esc(r.readOnlyReason || "")}">hands off</span>` : "";
     let downBadge = "";
     // Defined, with nothing of it on the host: not down, just not there.
     if (isStack && r.deployed === false)
@@ -646,7 +654,7 @@
       : `<td class="when hide-sm"${r.down ? ' style="color:var(--err)"' : ""}>${esc(r.state)}</td>`;
     return `
           <tr${r.stoppedAsExpected ? ' class="resting"' : ""}>
-            <td><strong>${esc(e.name)}</strong>${envTag}${ownerTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
+            <td><strong>${esc(e.name)}</strong>${envTag}${ownerTag}${lockTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
             <td class="hide-sm"><span class="type-tag">${type}</span></td>
             <td class="images hide-sm">${images}</td>
             ${when}
@@ -781,7 +789,7 @@
         const values = {};
         $("#modal-extra").querySelectorAll("input[type=checkbox]")
           .forEach((cb) => { checks[cb.id] = cb.checked; });
-        $("#modal-extra").querySelectorAll("input[type=text], input[type=url]")
+        $("#modal-extra").querySelectorAll("input[type=text], input[type=url], select")
           .forEach((field) => { values[field.id] = field.value.trim(); });
         backdrop.classList.remove("open");
         document.removeEventListener("keydown", onKey);
@@ -1053,9 +1061,12 @@
     await notice(title, summary);
   }
 
-  // Which containers are meant to sit stopped. A mark is kept by host and
+  // What can be said about a row, none of which changes anything on the host.
+  // Which containers are meant to sit stopped: a mark kept by host and
   // container name (app/expected.py), so it outlives the container being
-  // recreated. A container row offers its one container; a stack, each of its own.
+  // recreated; a container row offers its one container, a stack each of its
+  // own. And whether the row is hands off (app/handsoff.py): shown, and
+  // never updated, stopped or started from here.
   async function chooseExpected(entry) {
     const r = entry.row;
     const isStack = entry.kind === "stack";
@@ -1063,28 +1074,47 @@
       : [{ name: r.name, state: r.state, expectStopped: r.expectStopped }];
     const boxes = listed.map((m, n) => `
       <label class="chk"><input type="checkbox" id="ex-${n}"${m.expectStopped ? " checked" : ""}>
-        <span>${isStack ? `${esc(m.name)} <span class="img-note">${esc(m.state || "")}</span>` : "Expected to be stopped"}</span></label>`).join("");
-    const text = isStack
-      ? `On ${r.host}. Tick the containers that are meant to sit stopped. A ticked one that is stopped is not counted as down. The stack's updates are flagged as usual.`
-      : `On ${r.host}. While it is stopped it is shown greyed out as “stopped (expected)” instead of down, and an update for it is neither flagged nor emailed. Whenever it runs, it is shown as usual.`;
-    // An application's own container (app/managed.py): where that
-    // application's own page is on this host, for the link the row carries
-    // in place of buttons. One address serves all its containers there.
-    const by = !isStack && r.managedBy;
+        <span>${isStack ? `${esc(m.name)} <span class="img-note">${esc(m.state || "")}</span>`
+          : "Expected to be stopped — while it is stopped it is shown greyed out as “stopped (expected)” instead of down, and an update for it is neither flagged nor emailed"}</span></label>`).join("");
+    // An application's own container is hands off already, and for good.
+    const lockable = !r.managedBy;
+    let apps = [];
+    if (lockable) {
+      try { apps = (await api("/api/managed-apps")).apps || []; } catch (err) { /* offered without them */ }
+    }
+    const chosen = (r.manageIn || {}).id || "";
+    const lock = !lockable ? "" : `
+      <label class="chk"><input type="checkbox" id="ho-on"${r.handsOff ? " checked" : ""}>
+        <span>Hands off — still shown as it is, but never updated, stopped or started from Restruo, left out of “Update all”, and an update for it is neither flagged nor emailed</span></label>` +
+      (apps.length ? `
+      <label class="modal-field">If it is hands off because something else manages it, say what — its rows then link there
+        <select id="ho-app"><option value="">Nothing in particular</option>${apps.map((a) =>
+          `<option value="${esc(a.id)}"${a.id === chosen ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>` : "");
+    // Where that application's own page is on this host, for the link the
+    // row carries in place of buttons. One address serves all its rows there.
+    const by = r.managedBy || r.manageIn;
     const where = by ? `
       <label class="modal-field">Where ${esc(by.name)} is managed on ${esc(r.host)} — the address of its own page, for the link on its rows
         <input type="url" id="ex-url" value="${esc(by.url || "")}" placeholder="https://…" autocomplete="off" spellcheck="false"></label>` : "";
-    const answer = await confirmModal(isStack ? `Containers of “${entry.name}”` : `“${entry.name}”`,
-      text, { okText: "Save", extraHtml: boxes + where });
+    const text = `On ${r.host}.` + (isStack && listed.length
+      ? " Tick a container of it that is meant to sit stopped: while it is stopped it is not counted as down." : "");
+    const answer = await confirmModal(isStack ? `“${entry.name}” and its containers` : `“${entry.name}”`,
+      text, { okText: "Save", extraHtml: boxes + lock + where });
     if (!answer.confirmed) return;
     const changed = listed.filter((m, n) => !!m.expectStopped !== !!answer.checks[`ex-${n}`]);
     const url = by ? answer.values["ex-url"] || "" : "";
     const moved = !!by && url !== (by.url || "");
-    if (!changed.length && !moved) return;
+    const handsOff = lockable && !!answer.checks["ho-on"];
+    const app = handsOff ? answer.values["ho-app"] || "" : "";
+    const relocked = lockable && (handsOff !== !!r.handsOff || (handsOff && app !== chosen));
+    if (!changed.length && !moved && !relocked) return;
     try {
       for (const m of changed)
         await api("/api/expected-stopped",
           { method: "POST", body: { host: r.host, name: m.name, expected: !m.expectStopped } });
+      if (relocked)
+        await api("/api/hands-off", { method: "POST",
+          body: { host: r.host, kind: entry.kind, name: r.name, on: handsOff, app } });
       if (moved)
         await api("/api/managed-apps/url", { method: "POST", body: { app: by.id, host: r.host, url } });
     } catch (err) {

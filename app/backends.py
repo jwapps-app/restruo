@@ -8,6 +8,9 @@ never which kind it is talking to:
     view()    its section of the dashboard
     check()   what an update check finds on it
 
+and, when something is about to be changed on one of its hosts, host_of():
+which machine that is, by the name its own Docker engine gives.
+
 Each answers in the same shape — the rows dashboard.py documents — so the
 page draws a row the same way whoever supplied it, and consolidate.py can
 compare what two managers say about one host.
@@ -21,6 +24,7 @@ from abc import ABC, abstractmethod
 
 from . import arcane, dashboard, ownership
 from .errors import describe
+from .inventory import docker_hostname
 from .portainer import PortainerClient
 
 logger = logging.getLogger("restruo.backends")
@@ -63,6 +67,12 @@ class Backend(ABC):
     async def check(self, iid: int, checker) -> dict:
         """This instance's part of an update check, before consolidation."""
 
+    @abstractmethod
+    async def host_of(self, endpoint_id) -> str:
+        """The name of the machine behind one of its environments, worked
+        out as view() works out a row's `host`. Empty when it has no such
+        environment; raises when it cannot be asked."""
+
 
 class PortainerBackend(Backend):
     kind = ownership.PORTAINER
@@ -86,6 +96,12 @@ class PortainerBackend(Backend):
         result = await checker.check_portainer(iid, self.client)
         result["instance"] = self.describe_instance(iid)
         return result
+
+    async def host_of(self, endpoint_id) -> str:
+        for endpoint in await self.client.list_endpoints():
+            if str(endpoint.get("Id")) == str(endpoint_id):
+                return docker_hostname(endpoint) or endpoint.get("Name") or f"env {endpoint['Id']}"
+        return ""
 
 
 class ArcaneBackend(Backend):
@@ -140,6 +156,19 @@ class ArcaneBackend(Backend):
             # runs changed is looked up before anything is called an update.
             await checker.confirm_arcane(self.client, result)
         return result
+
+    async def host_of(self, endpoint_id) -> str:
+        for environment in await self.client.list_environments():
+            if environment["id"] == str(endpoint_id):
+                hostname = environment["hostname"]
+                if not hostname:
+                    # The manager's own host has no agent to report it.
+                    try:
+                        hostname = await self.client.docker_hostname(environment["id"])
+                    except Exception:
+                        hostname = ""
+                return hostname or environment["name"]
+        return ""
 
 
 BACKENDS = {backend.kind: backend for backend in (PortainerBackend, ArcaneBackend)}
