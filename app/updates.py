@@ -19,7 +19,7 @@ from .consolidate import consolidate
 from .errors import RegistryError, describe
 from .inventory import StackEntry, read_inventory
 from .notifiers import Notifier, UpdateEvent
-from .ownership import PORTAINER, Ownership
+from .ownership import APP, PORTAINER, Ownership
 from .portainer import PortainerClient, normalize_container, profiled_images, stack_env
 from .registry import Platform, RegistryClient, parse_image_ref, platform_of
 
@@ -545,6 +545,11 @@ class UpdateChecker:
                         ))
             for container in instance_result.get("containers", []):
                 if container["status"] != STATUS_UPDATE_AVAILABLE:
+                    continue
+                if container.get("owner") == APP:
+                    # An application's own container (managed.py) is updated
+                    # by that application and never from here, so a mail
+                    # about it could only invite what must not be done.
                     continue
                 if self.expected is not None and self.expected.stopped_as_expected(container):
                     # Left out of the record too, so it is announced should

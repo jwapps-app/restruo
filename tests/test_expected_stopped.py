@@ -35,7 +35,8 @@ NEW_DIGEST = "sha256:" + "2" * 64
 def portainer_lab() -> FakePortainer:
     lab = FakePortainer("Proxmox", endpoints={7: "nextcloud (agent)"})
     lab.endpoints[0]["Snapshots"] = [{"DockerSnapshotRaw": {"Info": {"Name": HOST}}}]
-    # AIO creates its containers through the Docker API: no compose labels.
+    # Here without the project label AIO gives its containers (test_managed.py has
+    # them as they are): a mark goes by host and name, and needs no label.
     lab.add_container(7, HELPER, HELPER_IMAGE, Id="d0" * 6, ImageID=OLD_IMAGE,
                       state="exited", status="Exited (0) 3 days ago")
     lab.add_container(7, "nextcloud-aio-apache", "registry.test/nextcloud/aio-apache:latest",

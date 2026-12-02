@@ -18,6 +18,12 @@ its own. So the directory says who the owner is:
 Those directories can be moved in every one of these tools, so the mapping
 is configuration (config.ownership), and an Arcane instance adds the roots
 it reports for itself.
+
+One more kind of owner is not a manager at all: an application that creates
+and runs its own containers, as Nextcloud AIO does (managed.py). No manager
+deployed those, so by the table above they are nobody's — and yet they are
+the last thing to be recreated from outside. They are the application's,
+and are changed nowhere but in it.
 """
 
 PORTAINER = "portainer"
@@ -25,6 +31,7 @@ ARCANE = "arcane"
 KOMODO = "komodo"
 CLI = "cli"                  # a compose project nobody's manager deployed
 STANDALONE = "standalone"    # not part of a compose project at all
+APP = "app"                  # an application that manages its own containers
 
 # Owners that are managers: something else that deploys, and so something
 # whose stacks nobody else may touch.
@@ -61,7 +68,12 @@ def _under(path: str, root: str) -> bool:
 
 
 class Ownership:
-    def __init__(self, paths: dict[str, list[str]] | None = None):
+    def __init__(self, paths: dict[str, list[str]] | None = None, apps=None):
+        if apps is None:
+            # What is built in holds wherever ownership is asked about.
+            from .managed import ManagedApps
+            apps = ManagedApps()
+        self.apps = apps
         self._paths: dict[str, set[str]] = {}
         for owner, roots in (paths if paths is not None else DEFAULT_PATHS).items():
             for root in roots:
@@ -100,6 +112,23 @@ class Ownership:
             # Part of a project, deployed by something that left no address.
             return CLI
         return STANDALONE
+
+    def app_of(self, labels: dict | None, name: str | None):
+        """The application that manages this container for itself, if one
+        does (a managed.ManagedApp). What a manager deployed is that
+        manager's whatever it is called, so it is never one of these."""
+        if self.owner_of(labels) in MANAGERS:
+            return None
+        return self.apps.match(labels, name)
+
+    def why_not(self, labels: dict | None, name: str | None, through: str) -> str | None:
+        """Why a container must not be changed through `through` — or None
+        when it may be."""
+        reason = may_act(self.owner_of(labels), through)
+        if reason:
+            return reason
+        app = self.app_of(labels, name)
+        return app.reason if app else None
 
 
 def may_act(owner: str, through: str) -> str | None:

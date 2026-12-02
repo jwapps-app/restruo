@@ -9,7 +9,9 @@ one stack.
 Each instance's section arrives here saying what it saw. This decides, for
 every container, the one instance that shows it — its owner's, when its
 owner is configured — tags each row with its owner, and marks the rows that
-must not be acted on from where they are shown.
+must not be acted on from where they are shown: another manager's, and
+those an application manages for itself (managed.py), which are nobody's
+to act on from here at all.
 
 It works the same on dashboard sections and on update-check results; both
 are a list of {"instance", "stacks", "containers"} whose rows carry
@@ -28,7 +30,7 @@ never modified: a section can be shown again from memory.
 
 import copy
 
-from .ownership import LABELS, PORTAINER, Ownership, may_act
+from .ownership import APP, LABELS, PORTAINER, Ownership, may_act
 
 # Kinds of manager Restruo reads and does not act through, with why. None
 # at present: this is where the next one starts out.
@@ -68,6 +70,10 @@ def consolidate(sections: list[dict], ownership: Ownership) -> list[dict]:
                 row["owner"] = ownership.owner_of_path(row.get("_dir") or "")
             else:
                 row["owner"] = ownership.owner_of(row.get("_labels"))
+                # An application that runs its own containers (managed.py).
+                app = ownership.app_of(row.get("_labels"), row.get("name"))
+                if app is not None:
+                    row["owner"], row["_app"] = APP, app
 
     # Who shows each container. Best first: the instance that lists it as one
     # of its own stacks and is its owner's kind; then any instance of its
@@ -99,9 +105,15 @@ def consolidate(sections: list[dict], ownership: Ownership) -> list[dict]:
                 # has nobody to be compared with, and stays where it is.
                 if shown_by and index not in shown_by:
                     continue
-                reason = READ_ONLY_KINDS.get(kind) or may_act(row["owner"], kind)
-                row["ownerLabel"] = LABELS.get(row["owner"], row["owner"])
+                app = row.get("_app")
+                reason = READ_ONLY_KINDS.get(kind) or \
+                    (app.reason if app else may_act(row["owner"], kind))
+                row["ownerLabel"] = app.name if app else LABELS.get(row["owner"], row["owner"])
                 row["host"] = str(row.get("_host") or "").strip()
+                if app:
+                    # Where it is changed instead, when that has been said.
+                    row["managedBy"] = {"id": app.id, "name": app.name,
+                                        "url": ownership.apps.url(app.id, row["host"])}
                 row["readOnly"] = bool(reason)
                 if reason:
                     row["readOnlyReason"] = reason

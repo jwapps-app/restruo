@@ -20,6 +20,15 @@ have kept. And where something cannot be read, the claim cannot be known,
 and the thorough options are refused or skipped, with the reason: a guard
 that cannot look does not pass.
 
+Volumes get more care than images, because an image can be pulled again
+and a volume cannot. Only a volume without a name is ever removed: the
+anonymous kind Docker makes for a container that asked for none in
+particular, which nothing can find again once that container is gone. A
+volume somebody named is somebody's data, and is left where it is however
+unused it looks — said in the result, so it can be removed by hand by
+whoever knows it is finished with. And a volume of an application that
+manages its own containers (managed.py) is not so much as considered.
+
 Leftover images (untagged, which is what an update leaves behind) and
 unused networks are a different matter and are handled as before.
 """
@@ -27,9 +36,11 @@ unused networks are a different matter and are handled as before.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 
 from .errors import UpstreamFailed, describe
+from .managed import ManagedApps
 from .ownership import PROJECT_LABEL, SWARM_STACK_LABEL
 from .portainer import image_names
 from .registry import parse_image_ref
@@ -51,6 +62,9 @@ class Claims:
     volumes: set[str] = field(default_factory=set)
     # Stacks that could not say what they use.
     unknown: list[str] = field(default_factory=list)
+    # Applications that manage their own containers, whose volumes are never
+    # removed. What is built in applies even to claims nobody filled in.
+    apps: ManagedApps = field(default_factory=ManagedApps, compare=False, repr=False)
 
     def claim_image(self, reference: str) -> bool:
         """Note a stack's claim on an image. False when the reference
@@ -94,6 +108,10 @@ class Claims:
         project = labels.get(PROJECT_LABEL) or labels.get(SWARM_STACK_LABEL)
         return volume.get("Name") in self.volumes or (bool(project) and project in self.projects)
 
+    def app_of_volume(self, volume: dict):
+        """The application whose volume this is, if it is one's."""
+        return self.apps.of_volume(volume.get("Name"))
+
 
 def _host(value) -> str:
     return str(value or "").strip().lower()
@@ -120,7 +138,7 @@ def claims_by_host(sections: list[dict]) -> dict[str, Claims]:
     return hosts
 
 
-def claims_for_instance(sections: list[dict], iid: int) -> dict[str, Claims]:
+def claims_for_instance(sections: list[dict], iid: int, apps: ManagedApps | None = None) -> dict[str, Claims]:
     """The claims on each environment of one instance, by environment id.
 
     A host is often seen by more than one manager, so a stack stopped in one
@@ -143,8 +161,12 @@ def claims_for_instance(sections: list[dict], iid: int) -> dict[str, Claims]:
     by_host = claims_by_host(sections)
     mine = next((s for s in sections if (s.get("instance") or {}).get("id") == iid), None)
     hosts = (mine or {}).get("_hosts") or {}
-    return {str(endpoint): by_host.get(_host(host)) or Claims()
-            for endpoint, host in hosts.items() if _host(host)}
+    out = {str(endpoint): by_host.get(_host(host)) or Claims()
+           for endpoint, host in hosts.items() if _host(host)}
+    if apps is not None:
+        for claims in out.values():
+            claims.apps = apps
+    return out
 
 
 # --- choosing ----------------------------------------------------------------------
@@ -174,6 +196,34 @@ def volumes_no_container_uses(volumes: list[dict], containers: list[dict]) -> li
         # Docker's own prune leaves another driver's volumes alone, and so does this.
         and (volume.get("Driver") or "local") == "local"
     ]
+
+
+# Docker's mark on a volume it made up a name for, since version 23. Before
+# that the made-up name is the only sign: sixty-four hex digits, which
+# nobody chooses.
+ANONYMOUS_LABEL = "com.docker.volume.anonymous"
+_MADE_UP_NAME_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def is_anonymous(volume: dict) -> bool:
+    """A volume nobody named: made for one container, and of no use to any
+    other once that one is gone."""
+    return ANONYMOUS_LABEL in (volume.get("Labels") or {}) or \
+        bool(_MADE_UP_NAME_RE.fullmatch(str(volume.get("Name") or "")))
+
+
+def _count(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+# How many names a note spells out before it says "and N more".
+NAMES_IN_A_NOTE = 12
+
+
+def _names(volumes: list[dict]) -> str:
+    names = sorted(str(v.get("Name")) for v in volumes)
+    more = len(names) - NAMES_IN_A_NOTE
+    return ", ".join(names[:NAMES_IN_A_NOTE]) + (f" and {more} more" if more > 0 else "")
 
 
 # --- removing ----------------------------------------------------------------------
@@ -231,7 +281,7 @@ async def remove_unused(client, endpoint_id, where: str, claims: Claims | None, 
                 if image not in held and await client.remove_image(endpoint_id, image):
                     out["images"] += 1
             if held:
-                out["kept"].append(f"{where}: {len(held)} image{'' if len(held) == 1 else 's'} "
+                out["kept"].append(f"{where}: {_count(len(held), 'image')} "
                                    "of a stack that is not running but still exists")
         except Exception as exc:
             out["errors"].append(f"{where}: images: {describe(exc)}")
@@ -239,13 +289,28 @@ async def remove_unused(client, endpoint_id, where: str, claims: Claims | None, 
     if volumes:
         try:
             unused = volumes_no_container_uses(await client.list_volumes(endpoint_id), containers)
-            held = [volume for volume in unused if claims.has_volume(volume)]
-            for volume in unused:
-                if volume not in held and await client.remove_volume(endpoint_id, volume["Name"]):
+            # An application's own volumes first, and whatever else is true
+            # of them: they are not candidates, and are not named as any.
+            theirs = [volume for volume in unused if claims.app_of_volume(volume)]
+            rest = [volume for volume in unused if volume not in theirs]
+            held = [volume for volume in rest if claims.has_volume(volume)]
+            named = [volume for volume in rest if volume not in held and not is_anonymous(volume)]
+            for volume in rest:
+                if volume in held or volume in named:
+                    continue
+                if await client.remove_volume(endpoint_id, volume["Name"]):
                     out["volumes"] += 1
             if held:
-                out["kept"].append(f"{where}: {len(held)} volume{'' if len(held) == 1 else 's'} "
+                out["kept"].append(f"{where}: {_count(len(held), 'volume')} "
                                    "of a stack that is not running but still exists")
+            if named:
+                out["kept"].append(
+                    f"{where}: {_count(len(named), 'named volume')} nothing uses "
+                    f"({_names(named)}) — a volume with a name is never removed from here")
+            for app in {claims.app_of_volume(v).id: claims.app_of_volume(v) for v in theirs}.values():
+                mine = [v for v in theirs if claims.app_of_volume(v).id == app.id]
+                out["kept"].append(f"{where}: {_count(len(mine), 'volume')} of {app.name} — "
+                                   "never removed from here")
         except Exception as exc:
             out["errors"].append(f"{where}: volumes: {describe(exc)}")
 

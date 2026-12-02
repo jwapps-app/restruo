@@ -104,6 +104,15 @@
   .owner-tag.manager { color: var(--text, inherit); }
   .kind-tag { font-size: 12px; color: var(--muted); font-weight: 400; }
   .ro-note { font-size: 12px; color: var(--muted); cursor: help; border-bottom: 1px dotted var(--muted); }
+  /* In place of buttons, on a row an application manages for itself. */
+  .manage-link { font-size: 13px; white-space: nowrap; color: var(--accent); text-decoration: none; }
+  .manage-link:hover { text-decoration: underline; }
+  .modal-field { display: block; margin-top: 14px; font-size: 13px; color: var(--muted); }
+  .modal-field input {
+    display: block; width: 100%; box-sizing: border-box; margin-top: 6px; padding: 8px 10px;
+    font: inherit; color: var(--text, inherit); background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px;
+  }
   .unreachable-note { padding: 12px 16px; color: var(--err); border-top: 1px solid var(--border); font-size: 14px; }
   .result-msg { font-size: 12px; display: block; margin-top: 4px; max-width: 260px; overflow-wrap: anywhere; }
   .result-msg.ok { color: var(--ok); }
@@ -428,11 +437,14 @@
     });
     const containers = (inst.containers || []).map((c) => {
       const info = updateInfoForCtr(iid, c.id, c.endpointId);
-      // Stopped, and marked as meant to be (app/expected.py): what the check
-      // found is still shown, but nothing about it is flagged or counted.
-      const quiet = !!c.stoppedAsExpected;
+      // Stopped, and marked as meant to be (app/expected.py), or an
+      // application's own container, which only that application updates
+      // (app/managed.py): what the check found is still shown, but nothing
+      // about it is flagged or counted, and nothing here acts on it.
+      const quiet = c.managedBy ? "app" : c.stoppedAsExpected ? "expected" : "";
       const checked = info
-        ? [{ image: c.image, status: info.status, detail: info.detail, rebuild: info.rebuild, quiet }] : [];
+        ? [{ image: c.image, status: info.status, detail: info.detail, rebuild: info.rebuild, quiet,
+             by: c.managedBy ? c.managedBy.name : "" }] : [];
       return {
         kind: "container", key: `${iid}:c:${c.endpointId ?? ""}:${c.id}`, iid, name: c.name, row: c, ...via,
         images: [c.image], checked,
@@ -488,8 +500,13 @@
   // --- drawing ---------------------------------------------------------------
 
   function imgLine(img) {
-    if (img.status === STATUS.UPDATE && img.quiet)
-      return `<span class="img-line" title="${esc((img.detail || "A newer image is available from the registry") + " — not flagged, because this container is expected to be stopped")}">${esc(img.image)} <span class="img-note">newer image available</span></span>`;
+    // Said, and nothing more: this line is text, and no update starts from it.
+    if (img.status === STATUS.UPDATE && img.quiet) {
+      const why = img.quiet === "app"
+        ? ` — ${img.by} updates its own containers, so this is updated from ${img.by} and never from here`
+        : " — not flagged, because this container is expected to be stopped";
+      return `<span class="img-line" title="${esc((img.detail || "A newer image is available from the registry") + why)}">${esc(img.image)} <span class="img-note">newer image available</span></span>`;
+    }
     if (img.status === STATUS.UPDATE)
       return `<span class="img-line upd" title="${esc(img.detail || "A newer image is available from the registry")}">⬆ ${esc(img.image)} <span class="img-note">${img.rebuild ? "new build" : "new version"}</span></span>`;
     if (img.status === STATUS.PINNED)
@@ -509,6 +526,11 @@
     // The server says which rows it will refuse; see app/dashboard.py and
     // app/consolidate.py. A row that is another manager's to change, or
     // that comes from a manager Restruo only reads, has no buttons at all.
+    // An application's own container: where it is changed instead, when
+    // that has been said (the ⋯ beside it is where it is said).
+    const by = e.row.managedBy;
+    if (by && safeUrl(by.url))
+      return `<a class="manage-link" href="${esc(by.url)}" target="_blank" rel="noopener noreferrer" title="${esc(e.row.readOnlyReason || "")}">Manage in ${esc(by.name)} ↗</a>`;
     if (e.row.readOnly)
       return `<span class="ro-note" title="${esc(e.row.readOnlyReason || "")}">read-only</span>`;
     if (e.row.updateProtected)
@@ -542,6 +564,9 @@
   // container row has it — whoever owns the container, since it changes how
   // Restruo shows it and nothing on the host — and a stack has it when one of
   // its containers is down or already marked.
+  // Only ever a link a browser follows: the address was typed in by someone.
+  const safeUrl = (url) => /^https?:\/\//i.test(url || "");
+
   function moreButton(e) {
     const r = e.row;
     if (!r.host) return "";  // a host that cannot be named has nothing to file a mark under
@@ -551,6 +576,7 @@
     const on = isStack ? members.some((m) => m.expectStopped) : r.expectStopped;
     const title = isStack ? "Choose which of its containers are expected to be stopped"
       : on ? "Marked as expected to be stopped — click to change"
+      : r.managedBy ? `Mark this container as expected to be stopped, or say where ${r.managedBy.name} is managed`
       : "Mark this container as expected to be stopped";
     return `<button class="more-btn${on ? " on" : ""}" data-act="expect" data-key="${esc(e.key)}"
       data-fk="${esc(e.key)}|expect" title="${title}" aria-label="${title}">⋯</button>`;
@@ -590,7 +616,7 @@
     // Whose it is: the manager that deployed it, and so the only one that
     // may change it.
     const ownerTag = r.owner
-      ? ` <span class="owner-tag${MANAGER_OWNERS.includes(r.owner) ? " manager" : ""}" title="${esc(OWNER_TITLES[r.owner] || "")}">${esc(r.ownerLabel || r.owner)}</span>` : "";
+      ? ` <span class="owner-tag${MANAGER_OWNERS.includes(r.owner) || r.managedBy ? " manager" : ""}" title="${esc(r.managedBy ? r.readOnlyReason || "" : OWNER_TITLES[r.owner] || "")}">${esc(r.ownerLabel || r.owner)}</span>` : "";
     let downBadge = "";
     // Defined, with nothing of it on the host: not down, just not there.
     if (isStack && r.deployed === false)
@@ -752,14 +778,17 @@
       setTimeout(() => (opts.okOnly ? $("#modal-confirm") : $("#modal-cancel")).focus(), 0);
       const done = (answer) => {
         const checks = {};
+        const values = {};
         $("#modal-extra").querySelectorAll("input[type=checkbox]")
           .forEach((cb) => { checks[cb.id] = cb.checked; });
+        $("#modal-extra").querySelectorAll("input[type=text], input[type=url]")
+          .forEach((field) => { values[field.id] = field.value.trim(); });
         backdrop.classList.remove("open");
         document.removeEventListener("keydown", onKey);
         $("#modal-extra").innerHTML = "";
         $("#modal-confirm").onclick = $("#modal-cancel").onclick = backdrop.onclick = null;
         if (opener && opener.focus) opener.focus();
-        resolve(opts.extraHtml ? { confirmed: answer, checks } : answer);
+        resolve(opts.extraHtml ? { confirmed: answer, checks, values } : answer);
       };
       $("#modal-confirm").onclick = () => done(true);
       $("#modal-cancel").onclick = () => done(false);
@@ -978,9 +1007,10 @@
     const name = inst.instance.name;
     // What a stack still needs is the server's to work out (app/cleanup.py):
     // a stack that is stopped keeps its images and volumes, and only one
-    // that has been removed gives them up.
+    // that has been removed gives its images up. A volume somebody named is
+    // never removed at all; the result says which were left.
     const answer = await confirmModal(`Clean up “${name}”?`,
-      "Removes Docker leftovers. Nothing a container uses is touched, running or stopped, and a stack that is only stopped keeps its images and volumes.",
+      "Removes Docker leftovers. Nothing a container uses is touched, running or stopped, a stack that is only stopped keeps its images and volumes, and no volume that has a name is ever removed.",
       { okText: "Clean up", extraHtml: `
       <label class="chk"><input type="checkbox" id="cl-images" checked>
         <span>Leftover images — the old versions left behind by updates</span></label>
@@ -989,7 +1019,7 @@
       <label class="chk"><input type="checkbox" id="cl-all-images">
         <span>Also every other image nothing needs — those of stacks you have removed, and any pulled and never used</span></label>
       <label class="chk"><input type="checkbox" id="cl-volumes">
-        <span>Volumes nothing needs — those of stacks and containers you have removed. <span class="danger">Permanently deletes the data</span> in them</span></label>` });
+        <span>Unnamed volumes nothing uses — the anonymous ones Docker makes for a container and leaves behind when it is removed. <span class="danger">Permanently deletes the data</span> in them. A volume with a name is never removed</span></label>` });
     const opts = answer.confirmed && {
       images: answer.checks["cl-images"] || answer.checks["cl-all-images"],
       allImages: answer.checks["cl-all-images"],
@@ -1037,15 +1067,26 @@
     const text = isStack
       ? `On ${r.host}. Tick the containers that are meant to sit stopped. A ticked one that is stopped is not counted as down. The stack's updates are flagged as usual.`
       : `On ${r.host}. While it is stopped it is shown greyed out as “stopped (expected)” instead of down, and an update for it is neither flagged nor emailed. Whenever it runs, it is shown as usual.`;
+    // An application's own container (app/managed.py): where that
+    // application's own page is on this host, for the link the row carries
+    // in place of buttons. One address serves all its containers there.
+    const by = !isStack && r.managedBy;
+    const where = by ? `
+      <label class="modal-field">Where ${esc(by.name)} is managed on ${esc(r.host)} — the address of its own page, for the link on its rows
+        <input type="url" id="ex-url" value="${esc(by.url || "")}" placeholder="https://…" autocomplete="off" spellcheck="false"></label>` : "";
     const answer = await confirmModal(isStack ? `Containers of “${entry.name}”` : `“${entry.name}”`,
-      text, { okText: "Save", extraHtml: boxes });
+      text, { okText: "Save", extraHtml: boxes + where });
     if (!answer.confirmed) return;
     const changed = listed.filter((m, n) => !!m.expectStopped !== !!answer.checks[`ex-${n}`]);
-    if (!changed.length) return;
+    const url = by ? answer.values["ex-url"] || "" : "";
+    const moved = !!by && url !== (by.url || "");
+    if (!changed.length && !moved) return;
     try {
       for (const m of changed)
         await api("/api/expected-stopped",
           { method: "POST", body: { host: r.host, name: m.name, expected: !m.expectStopped } });
+      if (moved)
+        await api("/api/managed-apps/url", { method: "POST", body: { app: by.id, host: r.host, url } });
     } catch (err) {
       if (err.status !== 401) await notice("Could not save that", err.message);
     }

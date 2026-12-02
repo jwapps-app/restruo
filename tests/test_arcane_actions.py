@@ -304,7 +304,7 @@ def with_leftovers():
     server.dangling = {"env1": ["sha256:a", "sha256:b"], "env2": ["sha256:c"]}
     server.add_image("env1", "nginx:1.25")     # no container uses it and no project names it
     server.add_volume("env1", "db-data")
-    server.add_volume("env1", "old-data")
+    server.add_volume("env1", "0f" * 32, anonymous=True)   # left behind by a container since removed
     net = lambda nid, name, **more: {"id": nid, "name": name, "scope": "local",  # noqa: E731
                                      "inUse": False, "isDefault": False, **more}
     server.networks["env1"] = [
@@ -389,6 +389,19 @@ async def test_a_project_that_was_brought_down_keeps_its_images_and_volumes():
     assert summary["kept"] == [
         "docker-sandbox: 1 image of a stack that is not running but still exists",
         "docker-sandbox: 1 volume of a stack that is not running but still exists"]
+
+
+@pytest.mark.asyncio
+async def test_a_volume_with_a_name_is_left_however_unused():
+    server = with_leftovers()
+    server.add_volume("env1", "old-data")
+    server.add_volume("env1", "oldapp_data", project="oldapp")     # of a project since removed
+    summary = await clean(server, volumes=True, images=False, networks=False)
+    assert [v["name"] for v in server.volumes["env1"]] == ["db-data", "old-data", "oldapp_data"]
+    assert summary["volumes"] == 1 and summary["ok"] is True
+    assert summary["kept"] == [
+        "docker-sandbox: 2 named volumes nothing uses (old-data, oldapp_data) — "
+        "a volume with a name is never removed from here"]
 
 
 @pytest.mark.asyncio

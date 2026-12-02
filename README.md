@@ -28,9 +28,12 @@ separately.
 - **Start / stop** per stack and container, so you can bring something back without
   logging into that machine's Portainer.
 - **Cleans up after itself**: prune the leftover images your `:latest` updates leave
-  behind, plus networks no container uses, and — only if you ask — every other image and
-  volume that nothing needs any more. A stack that is merely stopped
-  [keeps its images and volumes](#cleaning-up); only one you have removed gives them up.
+  behind, plus networks no container uses, and — only if you ask — every other image
+  nothing needs any more and the unnamed volumes containers leave behind. A stack that is
+  merely stopped [keeps its images and volumes](#cleaning-up), and a volume with a name is
+  never removed.
+- **Leaves alone what manages itself**: the containers of an application that runs its
+  own, such as Nextcloud AIO, are [shown and never acted on](#applications-that-manage-their-own-containers).
 - **Installs as a web app.** Add it to your phone's home screen; a 30-day session means a
   force-closed app reopens signed in.
 - Instances are added from a settings page — no config files, no restarts.
@@ -249,6 +252,54 @@ left out. And an instance that does not answer costs the page about four seconds
 it gets a card saying so, the others are drawn without waiting for it, and it fills in
 when it responds. While it is down it is not waited for again.
 
+## Applications that manage their own containers
+
+Some applications are their own manager. Nextcloud AIO's master container creates the
+rest of Nextcloud through the Docker socket and expects to be the only thing that ever
+replaces, stops or starts those containers. No manager deployed them, so by the table
+above they would be nobody's and keep their buttons — and pressing **Update** on one
+recreates it outside AIO, which breaks Nextcloud until AIO has rebuilt it.
+
+So Restruo treats such containers as the application's:
+
+- the row is labelled with the application (`Nextcloud AIO`) and has no Update, Stop or
+  Start. In their place is a **Manage in Nextcloud AIO** link, once you have said where
+  that is;
+- the server refuses an update, stop or start for one whatever it is sent, through
+  Portainer and through Arcane alike;
+- a newer image is still noted on the row, as text. It is not flagged, counted, part of
+  **Update all** or emailed: the application updates its own containers;
+- its volumes are never removed by [Clean up](#cleaning-up), used or not.
+
+Status is shown as for any container, and one can still be
+[marked as expected to be stopped](#containers-that-are-meant-to-be-stopped), which
+changes nothing on the host.
+
+Nextcloud AIO is built in and recognised on every host, by the compose project label
+`nextcloud-aio` that AIO puts on each container it creates. Its master container does
+not carry that label — it is whatever stack or project you deployed it as — and stays
+with the manager that deployed it. AIO's volumes are recognised by the `nextcloud_aio_`
+their names start with.
+
+The address of the application's own page is a fact about your installation, so it is
+not built in: open **⋯** on any of its rows and enter it (for AIO, usually
+`https://<host>:8080`). One address serves every row of that application on that host.
+It is kept in `app_managed.json` beside the instance list on the data volume. Further
+applications can be added in the same file, each told by a compose project label, by
+what its containers' names start with, or both:
+
+```json
+{
+  "apps": [
+    {"id": "mailcow", "name": "mailcow", "project": "mailcowdockerized",
+     "namePrefix": "", "volumePrefix": "mailcowdockerized_"}
+  ]
+}
+```
+
+The file is read when Restruo starts. A container that a manager deployed is never
+matched by such a rule, whatever it is called: it is that manager's.
+
 ## Containers that are meant to be stopped
 
 Some containers are stopped by design: a helper its application starts and stops for
@@ -325,8 +376,17 @@ Two more options are off by default:
 
 - **Every other image nothing needs** — the images of stacks you have removed, and
   anything pulled and never used.
-- **Volumes nothing needs** — the volumes of stacks and containers you have removed.
-  This permanently deletes the data in them.
+- **Unnamed volumes nothing uses** — the anonymous volumes Docker makes for a container
+  that asked for none in particular, left behind when that container was removed. This
+  permanently deletes the data in them.
+
+A volume that has a **name** is never removed, by either option or any other: an image
+can be pulled again, and what was in a volume cannot. Named volumes that nothing uses are
+listed in the result instead, so you can remove the ones you know are finished with by
+hand (`docker volume rm <name>`). And a volume of an
+[application that manages its own containers](#applications-that-manage-their-own-containers)
+is not considered at all — Nextcloud AIO removes its containers and creates them again
+whenever it updates, and for that moment nothing on the host uses Nextcloud's data.
 
 Neither takes anything from a stack that is only **stopped**. Stopping a stack removes
 its containers, so to Docker's own prune its images and volumes look exactly like
@@ -335,7 +395,7 @@ that is still defined there — in any manager you have added, so a stack stoppe
 Portainer is safe when the host is cleaned through Arcane, and the other way round —
 what it uses: the images its file names, the volumes compose labelled as its own, and
 any it declares `external`. Those are kept whether the stack is running or not, and the
-result says how many were. Remove the stack, and the next clean-up takes them.
+result says how many were. Remove the stack, and the next clean-up takes its images.
 
 What is left is removed one item at a time and never forced, so Docker's own refusal to
 delete anything a container still uses — running or stopped — always stands. Where it
@@ -385,14 +445,16 @@ API docs routes.
 | PUT | `/api/instances/{iid}` | Edit an instance (blank secret = keep existing) |
 | DELETE | `/api/instances/{iid}` | Remove an instance |
 | POST | `/api/instances/test` | Test a connection without saving |
-| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`), `readOnly`, and its `host` |
+| GET | `/api/stacks` | All stacks and standalone containers, with state. Each row has an `owner` (`portainer`, `arcane`, `komodo`, `cli`, `standalone`, or `app` with `managedBy: {id, name, url}`), `readOnly`, and its `host` |
+| GET | `/api/managed-apps` | The applications whose containers are theirs alone to change, and where each is managed: `{apps, urls}` |
+| POST | `/api/managed-apps/url` | Say where one is managed on a host: `{"app": "nextcloud-aio", "host": …, "url": "https://…"}`. A blank `url` forgets it |
 | GET | `/api/expected-stopped` | The containers marked as meant to be stopped: `[{host, name}]` |
 | POST | `/api/expected-stopped` | Mark one, or unmark it: `{"host": …, "name": …, "expected": true}`. `host` is a row's `host` |
 | POST | `/api/instances/{iid}/stacks/{sid}/update` | Repull + redeploy one stack |
 | POST | `/api/instances/{iid}/stacks/{sid}/start`, `/stop` | Start or stop a stack |
 | POST | `/api/instances/{iid}/containers/{cid}/update?endpointId=` | Repull + recreate one container. `endpointId` is required: ids are unique per host, and cloned hosts share them |
 | POST | `/api/instances/{iid}/containers/{cid}/start`, `/stop` — `?endpointId=` | Start or stop a container |
-| POST | `/api/instances/{iid}/prune` | Remove unused images/networks/volumes |
+| POST | `/api/instances/{iid}/prune` | Remove unused images, networks and unnamed volumes. The answer's `kept` says what was left on purpose |
 | GET | `/api/jobs/{id}` | Progress of a redeploy that outlived its request (see below) |
 | GET | `/api/updates` | Cached update-check results |
 | POST | `/api/check-updates` | Run an update check now |

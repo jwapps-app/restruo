@@ -93,6 +93,13 @@ class ArcaneActions:
         if reason:
             raise Refused(f"“{name}” is not changed from here. {reason}")
 
+    def _refuse_container(self, target: ContainerTarget) -> None:
+        """Another manager's container, or one an application manages for
+        itself (managed.py), is refused whatever the page offered."""
+        reason = self.owners.why_not(target.labels, target.name, ownership.ARCANE)
+        if reason:
+            raise Refused(f"“{target.name}” is not changed from here. {reason}")
+
     async def find_stack(self, client: ArcaneClient, sid: str, endpoint_id) -> ProjectTarget:
         """The project as Arcane has it now, with the containers it has on
         the host."""
@@ -260,7 +267,7 @@ class ArcaneActions:
         return {"ok": True, "message": "Repulled and recreated by Arcane — running."}
 
     async def update_container(self, client: ArcaneClient, iid: int, target: ContainerTarget) -> Job:
-        self._refuse_anothers(target.name, self.owners.owner_of(target.labels))
+        self._refuse_container(target)
         if is_arcane_image(target.image):
             raise Refused(f"“{target.name}”: {OWN_UPDATE_REASON}")
         timed = Timed(target.name)
@@ -288,7 +295,7 @@ class ArcaneActions:
     async def set_container_state(
         self, client: ArcaneClient, iid: int, target: ContainerTarget, running: bool
     ) -> dict:
-        self._refuse_anothers(target.name, self.owners.owner_of(target.labels))
+        self._refuse_container(target)
         timed = Timed(target.name)
         if not running and (is_arcane_image(target.image) or is_restruo_image(target.image)):
             raise Refused(f"“{target.name}”: {OWN_STOP_REASON}")

@@ -255,10 +255,12 @@ class Actions:
         return target.name if isinstance(target, ContainerTarget) else stack_name(target)
 
     def _refuse_anothers(self, target: ContainerTarget) -> None:
-        """A container another manager deployed is that manager's to change.
+        """A container another manager deployed is that manager's to change,
+        and one an application manages for itself is that application's.
         Everything here goes through Portainer, so what Arcane or Komodo owns
-        is refused — whatever the page offered."""
-        reason = ownership.may_act(self.owners.owner_of(target.labels), ownership.PORTAINER)
+        is refused, and so is what Nextcloud AIO runs — whatever the page
+        offered."""
+        reason = self.owners.why_not(target.labels, target.name, ownership.PORTAINER)
         if reason:
             raise Refused(f"“{target.name}” is not changed from here. {reason}")
 

@@ -207,11 +207,14 @@ class FakeArcaneServer:
         return image
 
     def add_volume(self, env_id: str, name: str, *, project: str | None = None,
-                   size: int = 5000, **extra) -> dict:
+                   size: int = 5000, anonymous: bool = False, **extra) -> dict:
         """A volume, labelled as compose labels the ones it creates when
-        `project` is given. It is in use when a container mounts it."""
+        `project` is given, and as Docker labels one it made up a name for
+        when `anonymous`. It is in use when a container mounts it."""
         labels = {"com.docker.compose.project": project,
                   "com.docker.compose.volume": name} if project else {}
+        if anonymous:
+            labels["com.docker.volume.anonymous"] = ""
         volume = {"name": name, "driver": "local", "scope": "local", "labels": labels,
                   "size": size, **extra}
         self.volumes.setdefault(env_id, []).append(volume)

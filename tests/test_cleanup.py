@@ -4,8 +4,16 @@ Stopping a stack removes its containers. To Docker's own prune, the images
 it would start from and the volumes its data is in then look like rubbish,
 and "every unused image" and "unused volumes" used to delete them. A stack
 that is stopped is not a stack that is gone: its images and volumes are kept
-for as long as any manager still has it defined, and go only once it has
-been removed — whichever manager the host is being cleaned through.
+for as long as any manager still has it defined — whichever manager the host
+is being cleaned through. Once it has been removed its images go.
+
+Its volumes do not. An image can be pulled again; what was in a volume
+cannot. So the only volume Clean up ever removes is one nobody named, which
+nothing could find again anyway. A named one is left and said to be left.
+And a volume of an application that manages its own containers — Nextcloud
+AIO takes its containers away and puts them back whenever it updates, and
+for that moment nothing uses its data — is never removed, whatever it looks
+like.
 """
 import json
 import re
@@ -19,6 +27,7 @@ from app.cleanup import (
     claims_by_host,
     claims_for_instance,
     images_no_container_uses,
+    is_anonymous,
     volumes_no_container_uses,
 )
 from app.config import InstanceConfig
@@ -31,6 +40,9 @@ from tests.conftest import BASIC
 from tests.fakes import FakeArcaneServer, FakePortainer
 
 HOST = "docker-apps"
+# The name Docker makes up for a volume nobody named.
+ANON = "0a1b" * 16
+ANONYMOUS = "com.docker.volume.anonymous"
 INSTANCE = InstanceConfig(name="Proxmox", base_url="https://portainer.test:9443", api_key="ptr_x")
 PROJECT = "com.docker.compose.project"
 ARCANE_ROOT = "/home/me/arcane/projects"
@@ -203,9 +215,9 @@ class DockerHost:
                             "RepoDigests": [], "Size": size, **extra})
         return self.images[-1]
 
-    def add_volume(self, name, project=None, size=5000, **extra):
-        self.volumes.append({"Name": name, "Driver": "local", "Scope": "local",
-                             "Labels": {PROJECT: project} if project else None,
+    def add_volume(self, name, project=None, size=5000, anonymous=False, **extra):
+        labels = {PROJECT: project} if project else {ANONYMOUS: ""} if anonymous else None
+        self.volumes.append({"Name": name, "Driver": "local", "Scope": "local", "Labels": labels,
                              "UsageData": {"Size": size, "RefCount": 0}, **extra})
 
     def add_container(self, name, image, *, stack=None, state="running", volumes=()):
@@ -308,7 +320,7 @@ def host_with_a_stopped_stack() -> DockerHost:
     host.add_volume("oldapp_data", project="oldapp", size=7000)
     # And things that never belonged to anything.
     host.add_image("alpine:3.19", size=50)
-    host.add_volume("0a1b2c3d4e5f", size=10)
+    host.add_volume(ANON, size=10, anonymous=True)
     return host
 
 
@@ -339,33 +351,112 @@ async def test_a_stopped_stack_keeps_its_images_and_a_removed_one_does_not():
     assert len(host.volumes) == 6, "volumes were not asked for"
 
 
-async def test_a_stopped_stack_keeps_its_volumes_and_a_removed_one_does_not():
+async def test_only_a_volume_nobody_named_is_removed():
     host = host_with_a_stopped_stack()
     summary = await clean(host, all_images=False)
 
     assert names(host.volumes, "Name") == [
-        "job-data", "paperless_data", "shared-media", "web_data"]
-    assert summary["volumes"] == 2 and summary["images"] == 0 and summary["spaceReclaimed"] == 7010
+        "job-data", "oldapp_data", "paperless_data", "shared-media", "web_data"]
+    assert summary["volumes"] == 1 and summary["images"] == 0 and summary["spaceReclaimed"] == 10
     assert summary["kept"] == [
-        "apps (agent): 2 volumes of a stack that is not running but still exists"]
+        "apps (agent): 2 volumes of a stack that is not running but still exists",
+        "apps (agent): 1 named volume nothing uses (oldapp_data) — "
+        "a volume with a name is never removed from here"]
     assert len(host.images) == 6, "images were not asked for"
 
 
-async def test_once_the_stack_is_removed_its_things_go_too():
+async def test_once_the_stack_is_removed_its_images_go_and_its_volumes_are_left_to_be_removed_by_hand():
     host = host_with_a_stopped_stack()
     host.stacks = [s for s in host.stacks if s["Name"] != "paperless"]
     summary = await clean(host)
     assert names(host.images, "RepoTags") == ["['job:1']", "['nginx:latest']"]
-    assert names(host.volumes, "Name") == ["job-data", "web_data"]
-    assert summary["kept"] == [] and summary["images"] == 4 and summary["volumes"] == 4
+    assert names(host.volumes, "Name") == [
+        "job-data", "oldapp_data", "paperless_data", "shared-media", "web_data"]
+    assert summary["images"] == 4 and summary["volumes"] == 1
+    assert summary["kept"] == [
+        "apps (agent): 3 named volumes nothing uses (oldapp_data, paperless_data, shared-media) — "
+        "a volume with a name is never removed from here"]
+
+
+@pytest.mark.parametrize("volume,anonymous", [
+    ({"Name": ANON, "Labels": {ANONYMOUS: ""}}, True),
+    ({"Name": ANON, "Labels": None}, True),                # an engine older than the label
+    ({"Name": "pgdata", "Labels": {ANONYMOUS: ""}}, True),    # Docker says so, whatever it is called
+    ({"Name": "pgdata", "Labels": {}}, False),
+    ({"Name": "paperless_data", "Labels": {PROJECT: "paperless"}}, False),
+    ({"Name": "0a1b2c3d4e5f", "Labels": None}, False),     # hex, and still a name somebody chose
+    ({"Name": ANON.upper(), "Labels": None}, False),
+    ({"Name": ANON + "0", "Labels": None}, False),
+    ({}, False),
+])
+def test_a_volume_is_anonymous_by_dockers_label_or_its_made_up_name(volume, anonymous):
+    assert is_anonymous(volume) is anonymous
+
+
+async def test_a_long_list_of_named_volumes_is_cut_short_in_the_note():
+    host = DockerHost()
+    for n in range(15):
+        host.add_volume(f"old_{n:02}")
+    summary = await clean(host, all_images=False)
+    assert summary["volumes"] == 0 and len(host.volumes) == 15
+    assert summary["kept"] == [
+        "apps (agent): 15 named volumes nothing uses (" + ", ".join(f"old_{n:02}" for n in range(12))
+        + " and 3 more) — a volume with a name is never removed from here"]
+
+
+# --- an application's own volumes -------------------------------------------------------
+
+AIO_VOLUMES = ["nextcloud_aio_database", "nextcloud_aio_nextcloud", "nextcloud_aio_nextcloud_data"]
+
+
+def host_while_aio_is_updating() -> DockerHost:
+    """AIO has taken its containers away and not yet put them back: for this
+    moment nothing on the host uses Nextcloud's data."""
+    host = DockerHost()
+    for name in AIO_VOLUMES:
+        host.add_volume(name)
+    host.add_volume(ANON, size=10, anonymous=True)
+    return host
+
+
+async def test_an_applications_volumes_are_never_removed_and_never_named_as_removable():
+    host = host_while_aio_is_updating()
+    summary = await clean(host, all_images=False)
+    assert names(host.volumes, "Name") == AIO_VOLUMES
+    assert host.deleted() == [f"volumes/{ANON}"]
+    assert summary["kept"] == [
+        "apps (agent): 3 volumes of Nextcloud AIO — never removed from here"]
+    assert "nextcloud_aio" not in json.dumps(summary)
+
+
+async def test_not_even_one_docker_calls_anonymous():
+    """The block is on the name and comes before every other question."""
+    host = DockerHost()
+    host.add_volume("nextcloud_aio_redis", anonymous=True)
+    summary = await clean(host, all_images=False)
+    assert host.deleted() == [] and summary["volumes"] == 0
+    assert summary["kept"] == [
+        "apps (agent): 1 volume of Nextcloud AIO — never removed from here"]
+
+
+async def test_the_block_holds_for_claims_nobody_filled_in():
+    host = host_while_aio_is_updating()
+    client = host.client()
+    summary = await Actions(Operations(), None, helper_image="x").prune(
+        client, 1, images=False, all_images=False, networks=False, volumes=True,
+        claims={"7": Claims()})
+    await client.aclose()
+    assert names(host.volumes, "Name") == AIO_VOLUMES and summary["volumes"] == 1
+    assert Claims().app_of_volume({"Name": "nextcloud_aio_apache"}).name == "Nextcloud AIO"
+    assert Claims().app_of_volume({"Name": "nextcloud_data"}) is None
+    assert Claims().app_of_volume({"Name": "my_nextcloud_aio_copy"}) is None
 
 
 async def test_things_are_removed_one_at_a_time_and_dockers_prunes_are_not_used():
     host = host_with_a_stopped_stack()
     await clean(host)
     assert sorted(host.deleted()) == [
-        "images/alpine:3.19", "images/oldapp:1", "images/oldapp:latest",
-        "volumes/0a1b2c3d4e5f", "volumes/oldapp_data"]
+        "images/alpine:3.19", "images/oldapp:1", "images/oldapp:latest", f"volumes/{ANON}"]
     pruned = [r.url.path for r in host.requests if r.url.path.endswith("/prune")]
     assert pruned == ["/api/endpoints/7/docker/images/prune"], "untagged leftovers, as before"
 
@@ -394,7 +485,7 @@ async def test_a_running_stack_needs_no_readable_file_to_keep_what_it_uses():
     host = host_with_a_stopped_stack()
     host.files[2] = ""
     summary = await clean(host)
-    assert summary["images"] == 2 and summary["volumes"] == 2, "its containers hold what it uses"
+    assert summary["images"] == 2 and summary["volumes"] == 1, "its containers hold what it uses"
 
 
 async def test_nothing_more_is_removed_when_the_containers_cannot_be_listed_then():
@@ -448,6 +539,9 @@ def both(client):
     arcane.add_volume("env-apps", "paperless_data", project="paperless")
     arcane.add_volume("env-apps", "photos_library", project="photos")
     arcane.add_volume("env-apps", "oldapp_data", project="oldapp", size=7000)
+    arcane.add_volume("env-apps", ANON, anonymous=True, size=10)
+    # Nextcloud AIO, caught between taking its containers away and putting them back.
+    arcane.add_volume("env-apps", "nextcloud_aio_nextcloud_data", size=90000)
 
     app.state.manager._clients[pid] = portainer
     app.state.manager._clients[aid] = arcane.client()
@@ -465,17 +559,21 @@ def test_a_stack_stopped_in_one_manager_is_safe_when_cleaning_through_the_other(
 
     assert [i["repoTags"] for i in arcane.images["env-apps"]] == [
         ["ghcr.io/paperless/paperless:2.1"], ["immich:release"]]
-    assert [v["name"] for v in arcane.volumes["env-apps"]] == ["paperless_data", "photos_library"]
+    assert [v["name"] for v in arcane.volumes["env-apps"]] == [
+        "paperless_data", "photos_library", "oldapp_data", "nextcloud_aio_nextcloud_data"]
     assert done["ok"] is True and done["images"] == 2 and done["volumes"] == 1
-    assert done["spaceReclaimed"] == 8400
+    assert done["spaceReclaimed"] == 1410
     assert done["kept"] == [
         "docker-apps: 2 images of a stack that is not running but still exists",
-        "docker-apps: 2 volumes of a stack that is not running but still exists"]
+        "docker-apps: 2 volumes of a stack that is not running but still exists",
+        "docker-apps: 1 named volume nothing uses (oldapp_data) — "
+        "a volume with a name is never removed from here",
+        "docker-apps: 1 volume of Nextcloud AIO — never removed from here"]
     # One name at a time, as Docker wants an image with several names removed.
     assert [a for a in arcane.actions if a[2] == "delete"] == [
         ("image", "oldapp:1", "delete"), ("image", "ghcr.io/acme/gone:1", "delete"),
         ("image", "ghcr.io/acme/gone:2", "delete"), ("image", "mirror.lan/gone:1", "delete"),
-        ("volume", "oldapp_data", "delete")]
+        ("volume", ANON, "delete")]
 
 
 def test_the_thorough_options_are_refused_while_another_instance_cannot_be_read(both):

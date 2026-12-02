@@ -57,7 +57,7 @@ itself before calling it a success. The others answer
 | `POST /agents/{id}/images/prune` with `{"dangling": true}` | Leftover (untagged) images. Never with `false` |
 | `GET /agents/{id}/networks`, then `DELETE /agents/{id}/networks/{networkId}` | Networks no container points at, one by one |
 | `GET /agents/{id}/images` (`id`, `repoTags`, `repoDigests`, `inUse`), then `DELETE /agents/{id}/images/{name}` | Every other image nothing needs, one name at a time, only when asked for |
-| `GET /agents/{id}/volumes` (`name`, `driver`, `inUse`, compose labels), then `DELETE /agents/{id}/volumes/{volumeName}` | Volumes nothing needs, one by one, only when asked for |
+| `GET /agents/{id}/volumes` (`name`, `driver`, `inUse`, `labels`), then `DELETE /agents/{id}/volumes/{volumeName}` | Unnamed volumes nothing uses, one by one, only when asked for. One is unnamed by its made-up 64-digit name — Arcane 3.2.1's listing leaves out Docker's `com.docker.volume.anonymous` label, which is what says so through Portainer; a named volume is never deleted |
 | `GET /agents/{id}/system/df` (`unusedImagesBytes`, `unusedVolumesBytes`) | Before and after, to say how much was freed |
 
 Arcane's own prunes are deliberately not used for anything but untagged images.

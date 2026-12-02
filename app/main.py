@@ -30,6 +30,7 @@ from .expected import MAX_NAME_LENGTH, ExpectedStopped
 from .gather import Gatherer
 from .helper_runner import default_helper_image
 from .instances import ClientManager, InstanceRecord, InstanceStore, destination
+from .managed import MAX_URL_LENGTH, ManagedApps
 from .notifiers import EmailNotifier, UpdateEvent, build_notifiers, compose_body
 from .operations import Job, Operations
 from .ownership import ARCANE, PORTAINER, Ownership
@@ -93,7 +94,11 @@ async def lifespan(app: FastAPI):
     app.state.limiter = LoginLimiter()
     # Who deployed what: each manager's usual directory, what the
     # configuration adds, and what an Arcane instance reports as it is read.
-    app.state.owners = Ownership()
+    # …and the applications that create and run their own containers, which
+    # no manager deployed and nothing but the application may change. The
+    # file beside the instance list adds to what is built in.
+    app.state.managed = ManagedApps(store.path.parent / "app_managed.json")
+    app.state.owners = Ownership(apps=app.state.managed)
     for owner, paths in config.ownership.paths.items():
         for path in paths:
             app.state.owners.learn(owner, path)
@@ -464,6 +469,38 @@ async def set_expected_stopped(request: Request, body: ExpectedStoppedInput):
     return marks.list()
 
 
+# --- applications that manage their own containers -----------------------------
+
+
+class ManagedUrlInput(BaseModel):
+    app: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
+    host: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
+    # Blank forgets the address.
+    url: str = Field(default="", max_length=MAX_URL_LENGTH)
+
+
+@app.get("/api/managed-apps", dependencies=[Depends(require_auth)])
+async def list_managed_apps(request: Request):
+    """The applications whose containers are theirs alone to change, and
+    where each one's own page is, host by host (managed.py)."""
+    return request.app.state.managed.list()
+
+
+@app.post("/api/managed-apps/url", dependencies=[Depends(require_auth)])
+async def set_managed_app_url(request: Request, body: ManagedUrlInput):
+    """Say where an application's own interface is on one host, for the
+    link its rows carry in place of buttons. Nothing on the host changes."""
+    managed: ManagedApps = request.app.state.managed
+    try:
+        await managed.set_url(body.app, body.host, body.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not save that: {describe(exc)}")
+    _audit(request, "set where %r is managed on host %r", body.app.strip(), body.host.strip())
+    return managed.list()
+
+
 # --- actions --------------------------------------------------------------------
 
 
@@ -548,7 +585,8 @@ async def get_job(request: Request, job_id: str):
 class PruneRequest(BaseModel):
     images: bool = True
     # The thorough two. Neither takes what a stack that still exists uses,
-    # running or not (cleanup.py).
+    # running or not, and `volumes` means the unnamed ones only: a volume
+    # somebody named is never removed (cleanup.py).
     allImages: bool = False
     networks: bool = True
     volumes: bool = False
@@ -566,7 +604,7 @@ async def prune_instance(request: Request, iid: int, body: PruneRequest):
         sections = await request.app.state.gatherer.sections(
             [(i, backend_for(c)) for i, c in _manager(request).items()]
         )
-        claims = claims_for_instance(sections, iid)
+        claims = claims_for_instance(sections, iid, request.app.state.managed)
     _audit(request, "prune instance %d (images=%s all=%s networks=%s volumes=%s)",
            iid, body.images, body.allImages, body.networks, body.volumes)
     return await _actions(request, client).prune(
