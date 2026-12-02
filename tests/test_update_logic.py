@@ -192,9 +192,10 @@ async def test_recreate_container_uses_portainer_recreate_action():
     assert len(requests) == 1
 
 
-async def test_prune_images_defaults_to_dangling_only():
+async def test_only_untagged_images_are_ever_handed_to_dockers_prune():
     """Stopping a stack removes its containers, so its images look unused.
-    The default must not delete them — only untagged update leftovers."""
+    Docker's prune of every unused image would delete them; it is not used
+    (tests/test_cleanup.py is what happens instead)."""
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -205,28 +206,33 @@ async def test_prune_images_defaults_to_dangling_only():
 
     client, _ = make_client(handler)
     pruned = await client.prune_images(2)
-    await client.prune_images(2, all_unused=True)
     await client.aclose()
-    assert seen == [{"dangling": ["true"]}, {"dangling": ["false"]}]
+    assert seen == [{"dangling": ["true"]}]
     assert pruned["SpaceReclaimed"] == 123
+    assert not hasattr(client, "prune_volumes"), "nor is Docker's volume prune"
 
 
-async def test_prune_volumes_includes_named_with_fallback():
-    calls = []
+async def test_a_removal_docker_refuses_is_an_answer_and_is_never_forced():
+    asked = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/api/endpoints/2/docker/volumes/prune"
-        calls.append(request.url.params.get("filters"))
-        if request.url.params.get("filters"):
-            # Older engine: rejects the "all" filter.
-            return httpx.Response(400, json={"message": "invalid filter 'all'"})
-        return httpx.Response(200, json={"VolumesDeleted": ["v1"], "SpaceReclaimed": 55})
+        asked.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path.endswith("/volumes/busy") or request.url.path.endswith("/images/busy:1"):
+            return httpx.Response(409, json={"message": "conflict: in use"})
+        if request.url.path.endswith("/volumes/gone"):
+            return httpx.Response(404, json={"message": "no such volume"})
+        return httpx.Response(200, json=[])
 
     client, _ = make_client(handler)
-    pruned = await client.prune_volumes(2)
+    assert await client.remove_volume(2, "old") is True
+    assert await client.remove_volume(2, "busy") is False
+    assert await client.remove_volume(2, "gone") is False
+    assert await client.remove_image(2, {"RepoTags": ["ghcr.io/acme/app:1", "ghcr.io/acme/app:2"]}) is True
+    assert await client.remove_image(2, {"RepoTags": ["busy:1", "busy:2"]}) is False
+    assert await client.remove_image(2, {"RepoTags": ["<none>:<none>"]}) is False
     await client.aclose()
-    assert calls == ['{"all": ["true"]}', None]
-    assert pruned["VolumesDeleted"] == ["v1"]
+    assert all(method == "DELETE" and params == {} for method, _, params in asked)
+    assert ("DELETE", "/api/endpoints/2/docker/images/ghcr.io/acme/app:2", {}) in asked
 
 
 async def test_unused_networks_are_removed_one_by_one_never_with_dockers_prune():

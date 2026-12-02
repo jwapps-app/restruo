@@ -107,4 +107,6 @@ def consolidate(sections: list[dict], ownership: Ownership) -> list[dict]:
                     row["readOnlyReason"] = reason
                 kept.append({k: v for k, v in row.items() if not k.startswith("_")})
             section[key] = kept
+        for key in [k for k in section if k.startswith("_")]:
+            del section[key]
     return sections

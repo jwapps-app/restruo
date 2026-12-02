@@ -136,9 +136,9 @@ class FakeArcaneServer:
         # What cleaning up would find, per environment.
         self.networks: dict[str, list[dict]] = {}
         self.dangling: dict[str, list[str]] = {}
-        self.unused_images: dict[str, list[str]] = {}
-        self.unused_volumes: dict[str, list[str]] = {}
-        self.volumes: dict[str, list[str]] = {}     # every volume's name
+        # Named images and volumes on each host (add_image, add_volume).
+        self.images: dict[str, list[dict]] = {}
+        self.volumes: dict[str, list[dict]] = {}
         self.bodies: list[tuple[str, dict]] = []
         self.page_sizes: list[int] = []
 
@@ -196,6 +196,34 @@ class FakeArcaneServer:
         self.containers.setdefault(env_id, []).append(container)
         return container
 
+    def add_image(self, env_id: str, *tags: str, id: str | None = None, size: int = 1000,
+                  **extra) -> dict:
+        """A named image. It is in use when a container's imageId is its id;
+        `refuse=True` makes Docker refuse to delete it all the same."""
+        number = sum(map(len, self.images.values())) + 1
+        image = {"id": id or "sha256:" + f"{number:x}".rjust(64, "e"), "repoTags": list(tags),
+                 "repoDigests": [], "size": size, **extra}
+        self.images.setdefault(env_id, []).append(image)
+        return image
+
+    def add_volume(self, env_id: str, name: str, *, project: str | None = None,
+                   size: int = 5000, **extra) -> dict:
+        """A volume, labelled as compose labels the ones it creates when
+        `project` is given. It is in use when a container mounts it."""
+        labels = {"com.docker.compose.project": project,
+                  "com.docker.compose.volume": name} if project else {}
+        volume = {"name": name, "driver": "local", "scope": "local", "labels": labels,
+                  "size": size, **extra}
+        self.volumes.setdefault(env_id, []).append(volume)
+        return volume
+
+    def _image_in_use(self, env_id: str, image: dict) -> bool:
+        return any(c.get("imageId") == image["id"] for c in self.containers[env_id])
+
+    def _volume_in_use(self, env_id: str, volume: dict) -> bool:
+        return any(m.get("name") == volume["name"]
+                   for c in self.containers[env_id] for m in c.get("mounts") or [])
+
     # --- answering as Arcane does ---
 
     def transport(self):
@@ -249,9 +277,49 @@ class FakeArcaneServer:
                                                  **self.docker_info.get(env_id, {})})
             if what == "networks":
                 return page(self.networks.get(env_id, []))
-            if what == "volumes":
-                return page([{"name": n, "inUse": n not in self.unused_volumes.get(env_id, [])}
-                             for n in self.volumes.get(env_id, [])])
+            if what == "images" and request.method == "GET":
+                return page([{**i, "inUse": self._image_in_use(env_id, i)}
+                             for i in self.images.get(env_id, [])])
+            if what == "volumes" and request.method == "GET":
+                return page([{**v, "inUse": self._volume_in_use(env_id, v)}
+                             for v in self.volumes.get(env_id, [])])
+            if what == "system/df":
+                return httpx.Response(200, json={"success": True, "data": {
+                    "unusedImagesBytes": sum(i["size"] for i in self.images.get(env_id, [])
+                                             if not self._image_in_use(env_id, i)),
+                    "unusedVolumesBytes": sum(v["size"] for v in self.volumes.get(env_id, [])
+                                              if not self._volume_in_use(env_id, v)),
+                    "buildCacheBytes": 0, "stoppedContainersBytes": 0}})
+            if request.method == "DELETE" and parts[2] in ("images", "volumes") and len(parts) >= 4:
+                # As Docker does it: one name at a time, and not if a
+                # container — running or stopped — still uses the thing.
+                kind, name = parts[2][:-1], "/".join(parts[3:])
+                self.actions.append((kind, name, "delete"))
+                if request.url.params.get("force") not in (None, "false"):
+                    return problem(500, "Error", "Restruo must never force a removal")
+                if kind == "image":
+                    listed = self.images.get(env_id, [])
+                    thing = next((i for i in listed if name in i["repoTags"]), None)
+                    if thing is None:
+                        # By id, Docker refuses an image with several names
+                        # unless forced — which is why it is not asked by id.
+                        by_id = any(i["id"] == name for i in listed)
+                        return problem(409, "Conflict", "must be forced") if by_id \
+                            else problem(404, "Not Found", "no such image")
+                    if self._image_in_use(env_id, thing) or thing.get("refuse"):
+                        return problem(409, "Conflict", "a container is using its referenced image")
+                    thing["repoTags"].remove(name)
+                    if not thing["repoTags"]:
+                        listed.remove(thing)
+                else:
+                    listed = self.volumes.get(env_id, [])
+                    thing = next((v for v in listed if v["name"] == name), None)
+                    if thing is None:
+                        return problem(404, "Not Found", "no such volume")
+                    if self._volume_in_use(env_id, thing) or thing.get("refuse"):
+                        return problem(409, "Conflict", "volume is in use")
+                    listed.remove(thing)
+                return httpx.Response(200, json={"success": True, "data": {"message": "removed"}})
             if request.method == "DELETE" and parts[2] == "networks":
                 self.actions.append(("network", parts[3], "delete"))
                 listed = self.networks.get(env_id, [])
@@ -268,25 +336,14 @@ class FakeArcaneServer:
                 body = jsonlib.loads(request.content or b"{}")
                 self.bodies.append((what, body))
                 self.actions.append((parts[2], env_id, "prune"))
-                if parts[2] == "images":
+                if parts[2] == "images" and body == {"dangling": True}:
                     gone = list(self.dangling.pop(env_id, []))
-                    if body.get("dangling") is False:
-                        gone += self.unused_images.pop(env_id, [])
                     return httpx.Response(200, json={"success": True, "data": {
                         "imagesDeleted": gone, "spaceReclaimed": 1000 * len(gone)}})
-                if parts[2] == "system":
-                    # Only volumes may be asked for; anything else here would
-                    # be Arcane removing stopped containers or live networks.
-                    others = {k: (v or {}).get("mode") for k, v in body.items() if k != "volumes"}
-                    if set(others) != {"containers", "images", "networks", "buildCache"} \
-                            or set(others.values()) != {"none"}:
-                        return problem(500, "Error", f"system prune asked for more than volumes: {others}")
-                    if (body.get("volumes") or {}).get("mode") == "all":
-                        for name in self.unused_volumes.pop(env_id, []):
-                            self.volumes[env_id].remove(name)
-                    return httpx.Response(200, json={"success": True, "data": {
-                        "success": True, "volumeSpaceReclaimed": 5000, "spaceReclaimed": 5000}})
-                return problem(500, "Error", "Restruo must not use Arcane's own network or volume prune")
+                # Every other prune takes what a stopped stack or a stopped
+                # container still needs, and none can be told not to.
+                return problem(500, "Error", "Restruo must only ever prune untagged images: "
+                                             f"{what} {body}")
             if request.method == "POST":
                 return self._act(env_id, parts[2:], request, problem)
         return problem(404, "Not Found", f"no route {path}")

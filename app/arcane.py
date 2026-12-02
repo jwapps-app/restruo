@@ -21,6 +21,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from urllib.parse import quote
 
 import httpx
 
@@ -31,6 +32,7 @@ from .ownership import PROJECT_LABEL, SWARM_STACK_LABEL, WORKING_DIR_LABEL
 from .registry import Platform, is_digest, platform_of
 from .portainer import (
     container_name,
+    image_names,
     is_restruo_image,
     networks_safe_to_remove,
     normalize_container,
@@ -46,14 +48,13 @@ SUPPORTED_MAJOR = 3
 PAGE_SIZE = 100
 MAX_PAGES = 50
 
-# After a volume prune, Arcane's volume listing lags a couple of seconds.
-VOLUME_RECOUNTS = 3
-VOLUME_RECOUNT_SECONDS = 2.0
-
 # Ids go into URLs and into the page. Arcane's are short opaque strings
 # ("0" for the manager's own host); anything else is not acted on.
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _CONTAINER_ID_RE = re.compile(r"[0-9a-fA-F]{12,64}")
+_IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
+_IMAGE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:-]{0,254}")
+_VOLUME_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}")
 
 # The only labels read from a container: which compose project it belongs
 # to and where that was deployed from. Labels can hold anything, so the rest
@@ -99,6 +100,9 @@ def _container(raw: dict) -> dict | None:
         "State": str(raw.get("state") or ""),
         "Status": str(raw.get("status") or ""),
         "Labels": {k: str(labels[k]) for k in _KEPT_LABELS if labels.get(k)},
+        # Which volumes it mounts, by name, and nothing else about them.
+        "Mounts": [{"Name": str(m["name"])} for m in (raw.get("mounts") or [])
+                   if isinstance(m, dict) and m.get("name")],
         "update": _update_info(raw.get("updateInfo")),
     }
 
@@ -343,52 +347,73 @@ class ArcaneClient:
 
     # --- cleaning up ---------------------------------------------------------------
     #
-    # Named and shaped as PortainerClient's, so actions.prune_endpoints serves
+    # Named and shaped as PortainerClient's, so cleanup.prune_endpoints serves
     # both: an environment here is what an endpoint is there.
 
-    async def prune_images(self, environment_id: str, all_unused: bool = False) -> dict:
-        """Remove dangling images — or, with all_unused, every image no
-        container uses."""
-        data = await self._post(f"/agents/{environment_id}/images/prune",
-                                body={"dangling": not all_unused})
+    async def prune_images(self, environment_id: str) -> dict:
+        """Remove leftover images: the untagged ones a re-pull leaves behind.
+        Never every unused image — see cleanup.py."""
+        data = await self._post(f"/agents/{environment_id}/images/prune", body={"dangling": True})
         return {"ImagesDeleted": data.get("imagesDeleted") or [],
                 "SpaceReclaimed": data.get("spaceReclaimed") or 0}
 
-    async def _volumes(self, environment_id: str) -> dict[str, bool]:
-        """Every volume's name, and whether a container uses it."""
-        return {str(v["name"]): bool(v.get("inUse"))
-                for v in await self._paged(f"/agents/{environment_id}/volumes") if v.get("name")}
+    # What cleanup.py removes one at a time. Arcane's own prunes are not
+    # used for these: none of them can be told to leave a stack's things
+    # alone. Nothing is forced, so Docker's refusal to delete what a
+    # container still uses stands, and is taken as the answer.
 
-    async def prune_volumes(self, environment_id: str) -> dict:
-        """Remove every volume no container references — named ones included.
-        Destructive by nature; callers gate it behind explicit consent.
-
-        Arcane's volume prune removes anonymous volumes only, as Docker's
-        does by default. Its general prune takes a mode per kind of thing,
-        and "all" for volumes is the one that takes named ones too — so that
-        is used, with every other kind set to "none". It does not say which
-        volumes went, so they are counted from the listing before and after —
-        and the listing takes a moment to catch up with what was just done.
-        """
-        before = await self._volumes(environment_id)
-        unused = {name for name, in_use in before.items() if not in_use}
-        data = await self._post(f"/agents/{environment_id}/system/prune", body={
-            "volumes": {"mode": "all"},
-            "containers": {"mode": "none"}, "images": {"mode": "none"},
-            "networks": {"mode": "none"}, "buildCache": {"mode": "none"},
-        })
-        gone: list[str] = []
+    async def _remove(self, path: str) -> bool:
         try:
-            for attempt in range(VOLUME_RECOUNTS):
-                gone = sorted(set(before) - set(await self._volumes(environment_id)))
-                if set(gone) >= unused:
-                    break
-                if attempt < VOLUME_RECOUNTS - 1:
-                    await asyncio.sleep(VOLUME_RECOUNT_SECONDS)
-        except Exception:
-            pass   # removed, but how many is not known
-        return {"VolumesDeleted": gone,
-                "SpaceReclaimed": data.get("volumeSpaceReclaimed") or 0}
+            await self._post(path, method="DELETE")
+        except ArcaneError as exc:
+            if exc.status_code in (404, 409):
+                return False
+            raise
+        return True
+
+    async def list_images(self, environment_id: str) -> list[dict]:
+        return [
+            {"Id": i["id"],
+             "RepoTags": [t for t in (i.get("repoTags") or []) if isinstance(t, str)],
+             "RepoDigests": [d for d in (i.get("repoDigests") or []) if isinstance(d, str)],
+             "InUse": bool(i.get("inUse"))}
+            for i in await self._paged(f"/agents/{environment_id}/images")
+            if isinstance(i.get("id"), str) and _IMAGE_ID_RE.fullmatch(i["id"])
+        ]
+
+    async def remove_image(self, environment_id: str, image: dict) -> bool:
+        """Remove an image by taking away each of its names; it goes with
+        the last one. True when it is gone. By name and not by id: Docker
+        will not remove an image with more than one name by its id unless
+        forced, and forcing is what must never happen."""
+        gone = [
+            await self._remove(f"/agents/{environment_id}/images/{quote(name, safe=':')}")
+            for name in image_names(image) if _IMAGE_NAME_RE.fullmatch(name)
+        ]
+        return bool(gone) and len(gone) == len(image_names(image)) and all(gone)
+
+    async def list_volumes(self, environment_id: str) -> list[dict]:
+        out = []
+        for v in await self._paged(f"/agents/{environment_id}/volumes"):
+            labels = v.get("labels") if isinstance(v.get("labels"), dict) else {}
+            if isinstance(v.get("name"), str) and _VOLUME_NAME_RE.fullmatch(v["name"]):
+                out.append({
+                    "Name": v["name"], "Driver": str(v.get("driver") or "local"),
+                    "InUse": bool(v.get("inUse")),
+                    "Labels": {k: str(labels[k]) for k in (PROJECT_LABEL, SWARM_STACK_LABEL)
+                               if labels.get(k)},
+                })
+        return out
+
+    async def remove_volume(self, environment_id: str, name: str) -> bool:
+        return await self._remove(f"/agents/{environment_id}/volumes/{name}")
+
+    async def disk_usage(self, environment_id: str) -> dict:
+        """Bytes that unused images and unused volumes hold, to tell what a
+        removal freed."""
+        data = (await self._get(f"/agents/{environment_id}/system/df")).get("data") or {}
+        return {"images": data.get("unusedImagesBytes") or 0,
+                "volumes": data.get("unusedVolumesBytes") or 0}
 
     async def _networks_and_their_users(self, environment_id: str) -> tuple[list[dict], list[dict]]:
         """Every network and every container on the host, as the Docker API
@@ -620,6 +645,10 @@ def project_row(entry: ProjectEntry, inventory: ArcaneInventory) -> dict:
         "_host": inventory.hosts.get(entry.environment_id, ""),
         "_members": [c["Id"] for c in own],
         "_dir": project["path"],
+        # For cleanup.py, as dashboard.stack_claims: the compose file is not
+        # kept, so what a project uses is what Arcane says its images are.
+        "_claims": {"images": _project_images(entry), "volumes": [],
+                    "complete": bool(_project_images(entry))},
     }
 
 
@@ -652,6 +681,10 @@ def arcane_view(inventory: ArcaneInventory) -> dict:
         "environments": len(inventory.environments),
         "environmentErrors": environment_errors(inventory),
         "_roots": sorted(inventory.roots),
+        # For cleanup.py: which machine each environment is, and the ones
+        # whose projects could not be listed.
+        "_hosts": dict(inventory.hosts),
+        "_unread": sorted(inventory.environment_name(e) for e in inventory.errors),
     }
 
 

@@ -15,6 +15,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 from . import health, helper_runner, outcome, ownership
+from .cleanup import prune_endpoints
 from .errors import NotFound, PortainerError, Refused, UpstreamFailed, describe
 from .operations import (
     Job,
@@ -215,44 +216,6 @@ async def update_stopped_stack(client: PortainerClient, stack: dict) -> dict:
 # --- cleaning up ------------------------------------------------------------------
 
 
-async def prune_endpoints(
-    client, endpoints: list[dict], *,
-    images: bool, all_images: bool, networks: bool, volumes: bool,
-) -> dict:
-    """Remove unused Docker leftovers on each environment, carrying on past
-    one that fails. Every failure is in the summary's `errors`. `client` is a
-    PortainerClient or an ArcaneClient: both prune by the same three names."""
-    summary = {
-        "ok": True, "spaceReclaimed": 0,
-        "images": 0, "networks": 0, "volumes": 0, "errors": [],
-    }
-    for endpoint in endpoints:
-        endpoint_id = endpoint["Id"]
-        if images:
-            try:
-                pruned = await client.prune_images(endpoint_id, all_unused=all_images)
-                summary["images"] += len(pruned.get("ImagesDeleted") or [])
-                summary["spaceReclaimed"] += pruned.get("SpaceReclaimed") or 0
-            except Exception as exc:
-                summary["errors"].append(f"images: {describe(exc)}")
-        if networks:
-            try:
-                removed, failures = await client.remove_unused_networks(endpoint_id)
-                summary["networks"] += removed
-                summary["errors"].extend(f"networks: {f}" for f in failures)
-            except Exception as exc:
-                summary["errors"].append(f"networks: {describe(exc)}")
-        if volumes:
-            try:
-                pruned = await client.prune_volumes(endpoint_id)
-                summary["volumes"] += len(pruned.get("VolumesDeleted") or [])
-                summary["spaceReclaimed"] += pruned.get("SpaceReclaimed") or 0
-            except Exception as exc:
-                summary["errors"].append(f"volumes: {describe(exc)}")
-    summary["ok"] = not summary["errors"]
-    return summary
-
-
 # --- the actions --------------------------------------------------------------------
 
 
@@ -415,9 +378,10 @@ class Actions:
 
     async def prune(
         self, client: PortainerClient, iid: int, *,
-        images: bool, all_images: bool, networks: bool, volumes: bool,
+        images: bool, all_images: bool, networks: bool, volumes: bool, claims=None,
     ) -> dict:
-        """Remove unused Docker leftovers on every environment of one instance."""
+        """Remove unused Docker leftovers on every environment of one
+        instance. `claims` says what stacks still need kept (cleanup.py)."""
         try:
             endpoints = await client.list_endpoints()
         except Exception as exc:
@@ -425,5 +389,5 @@ class Actions:
         async with self.ops.exclusive(prune_key(iid)):
             return await prune_endpoints(
                 client, endpoints, images=images, all_images=all_images,
-                networks=networks, volumes=volumes,
+                networks=networks, volumes=volumes, claims=claims,
             )

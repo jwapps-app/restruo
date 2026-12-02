@@ -976,25 +976,20 @@
   async function runCleanup(inst) {
     const iid = inst.instance.id;
     const name = inst.instance.name;
-    // Stopping a stack removes its containers, so its images look unused.
-    // Name them, because "all unused images" would delete exactly those.
-    // An Arcane project that was brought down has no containers either.
-    const stopped = (inst.stacks || []).filter((s) => s.stopped || s.deployed === false).map((s) => s.name);
-    const stoppedWarning = stopped.length
-      ? `<div class="chk"><span class="danger">⚠ ${plural(stopped.length, "stopped stack")} on this instance (${esc(stopped.join(", "))}). Stopping a stack removes its containers, so its images and volumes look unused — the two ticked-off options below would delete them.</span></div>`
-      : "";
+    // What a stack still needs is the server's to work out (app/cleanup.py):
+    // a stack that is stopped keeps its images and volumes, and only one
+    // that has been removed gives them up.
     const answer = await confirmModal(`Clean up “${name}”?`,
-      "Removes Docker leftovers. Running stacks and containers are never touched.",
+      "Removes Docker leftovers. Nothing a container uses is touched, running or stopped, and a stack that is only stopped keeps its images and volumes.",
       { okText: "Clean up", extraHtml: `
       <label class="chk"><input type="checkbox" id="cl-images" checked>
         <span>Leftover images — the old versions left behind by updates</span></label>
       <label class="chk"><input type="checkbox" id="cl-networks" checked>
         <span>Networks that no container uses — a stopped container's network is kept</span></label>
-      ${stoppedWarning}
       <label class="chk"><input type="checkbox" id="cl-all-images">
-        <span>Also every image no container uses — <span class="danger">includes stopped stacks</span>, which then need a re-pull before they can start</span></label>
+        <span>Also every other image nothing needs — those of stacks you have removed, and any pulled and never used</span></label>
       <label class="chk"><input type="checkbox" id="cl-volumes">
-        <span>Unused volumes — <span class="danger">permanently deletes the data</span> in them, stopped stacks included</span></label>` });
+        <span>Volumes nothing needs — those of stacks and containers you have removed. <span class="danger">Permanently deletes the data</span> in them</span></label>` });
     const opts = answer.confirmed && {
       images: answer.checks["cl-images"] || answer.checks["cl-all-images"],
       allImages: answer.checks["cl-all-images"],
@@ -1014,6 +1009,7 @@
       if (opts.volumes) parts.push(plural(done.volumes, "volume"));
       title = done.ok ? `Cleanup finished — ${name}` : `Cleanup finished with errors — ${name}`;
       summary = `Freed ${fmtBytes(done.spaceReclaimed)} — removed ${parts.join(", ")}.` +
+        ((done.kept || []).length ? `\n\nKept on purpose:\n${done.kept.join("\n")}` : "") +
         (done.errors.length ? `\n\nProblems: ${done.errors.join("; ")}` : "");
     } catch (err) {
       title = `Cleanup failed — ${name}`;

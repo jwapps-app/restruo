@@ -135,6 +135,37 @@ def stack_images(stack: dict, file_content: str, containers: list[dict]) -> list
     return resolved or declared
 
 
+def external_volumes(file_content: str, env: dict[str, str] | None = None) -> list[str]:
+    """Volumes a stack's file uses without creating them (`external: true`),
+    by the name Docker knows them under. Compose labels the volumes it
+    creates with the project; these carry no such mark, so they are named
+    here for anything that needs to know whose they are."""
+    try:
+        doc = yaml.safe_load(file_content or "")
+    except yaml.YAMLError:
+        return []
+    volumes = doc.get("volumes") if isinstance(doc, dict) else None
+    if not isinstance(volumes, dict):
+        return []
+    out = []
+    for key, spec in volumes.items():
+        if not isinstance(spec, dict) or not spec.get("external"):
+            continue
+        external = spec["external"]
+        name = spec.get("name") or (external.get("name") if isinstance(external, dict) else None) or key
+        name = interpolate(str(name), env or {})
+        if name:
+            out.append(name)
+    return out
+
+
+def image_names(image: dict) -> list[str]:
+    """The names an image in Docker's listing goes by. An image a re-pull
+    left behind has none ("<none>:<none>")."""
+    return [t for t in image.get("RepoTags") or []
+            if isinstance(t, str) and t and "<none>" not in t]
+
+
 PREDEFINED_NETWORKS = ("bridge", "host", "none")
 
 
@@ -503,26 +534,67 @@ class PortainerClient:
         self._check(response)
         return response.json()
 
-    async def prune_images(self, endpoint_id: int, all_unused: bool = False) -> dict:
-        """Remove unused images.
-
-        Default (dangling only) removes untagged layers — which includes the
-        old image a re-pull leaves behind, since the tag moves to the new one.
-        That reclaims update leftovers without touching anything nameable.
-
-        all_unused removes every image no container references. Stopping a
-        stack in Portainer REMOVES its containers, so a stopped stack's images
-        look unused and get deleted — the stack then can't start until they are
-        pulled again. Callers must make that consequence explicit.
-        """
+    async def prune_images(self, endpoint_id: int) -> dict:
+        """Remove leftover images: the untagged ones, which is what a re-pull
+        leaves behind when the tag moves to the new image. Nothing that still
+        has a name is touched. Docker's prune of every unused image is never
+        used: it cannot tell a stopped stack's images from rubbish (cleanup.py)."""
         response = await self._request(
             "POST",
             f"/api/endpoints/{endpoint_id}/docker/images/prune",
-            params={"filters": json.dumps({"dangling": ["false" if all_unused else "true"]})},
+            params={"filters": json.dumps({"dangling": ["true"]})},
             timeout=timing.REDEPLOY_TIMEOUT,
         )
         self._check(response)
         return response.json()
+
+    # What cleanup.py removes one at a time. Nothing is forced: when Docker
+    # refuses — a container still uses it, another image is built on it —
+    # that is the answer, and the thing stays.
+
+    async def _remove(self, path: str) -> bool:
+        response = await self._request("DELETE", path, timeout=timing.REDEPLOY_TIMEOUT)
+        if response.status_code in (404, 409):
+            return False
+        self._check(response)
+        return True
+
+    async def list_images(self, endpoint_id: int) -> list[dict]:
+        response = await self._request("GET", f"/api/endpoints/{endpoint_id}/docker/images/json")
+        self._check(response)
+        body = response.json()
+        return [i for i in body if isinstance(i, dict)] if isinstance(body, list) else []
+
+    async def remove_image(self, endpoint_id: int, image: dict) -> bool:
+        """Remove an image by taking away each of its names; it goes with
+        the last one. True when it is gone."""
+        gone = [
+            await self._remove(f"/api/endpoints/{endpoint_id}/docker/images/{name}")
+            for name in image_names(image)
+        ]
+        return bool(gone) and all(gone)
+
+    async def list_volumes(self, endpoint_id: int) -> list[dict]:
+        response = await self._request("GET", f"/api/endpoints/{endpoint_id}/docker/volumes")
+        self._check(response)
+        body = response.json()
+        listed = body.get("Volumes") if isinstance(body, dict) else None
+        return [v for v in listed or [] if isinstance(v, dict)]
+
+    async def remove_volume(self, endpoint_id: int, name: str) -> bool:
+        return await self._remove(f"/api/endpoints/{endpoint_id}/docker/volumes/{name}")
+
+    async def disk_usage(self, endpoint_id: int) -> dict:
+        """Bytes held by images and by volumes, to tell what a removal freed."""
+        response = await self._request(
+            "GET", f"/api/endpoints/{endpoint_id}/docker/system/df",
+            timeout=timing.REDEPLOY_TIMEOUT,
+        )
+        self._check(response)
+        body = response.json() if isinstance(response.json(), dict) else {}
+        sizes = [((v or {}).get("UsageData") or {}).get("Size") or 0
+                 for v in body.get("Volumes") or [] if isinstance(v, dict)]
+        return {"images": body.get("LayersSize") or 0, "volumes": sum(s for s in sizes if s > 0)}
 
     async def list_networks(self, endpoint_id: int) -> list[dict]:
         response = await self._request(
@@ -558,30 +630,6 @@ class PortainerClient:
             except Exception as exc:
                 errors.append(f"{network.get('Name')}: {describe(exc)}")
         return removed, errors
-
-    async def prune_volumes(self, endpoint_id: int) -> dict:
-        """Remove ALL volumes no container references — named ones included.
-        Destructive by nature; callers must gate this behind explicit consent.
-        Older engines reject the all filter, where the default prune (anonymous
-        volumes only) is the best available."""
-        try:
-            response = await self._request(
-                "POST",
-                f"/api/endpoints/{endpoint_id}/docker/volumes/prune",
-                params={"filters": json.dumps({"all": ["true"]})},
-                timeout=timing.REDEPLOY_TIMEOUT,
-            )
-            self._check(response)
-        except PortainerError as exc:
-            if exc.status_code != 400:
-                raise
-            response = await self._request(
-                "POST",
-                f"/api/endpoints/{endpoint_id}/docker/volumes/prune",
-                timeout=timing.REDEPLOY_TIMEOUT,
-            )
-            self._check(response)
-        return response.json()
 
     async def set_stack_state(self, stack_id: int, endpoint_id: int, running: bool) -> dict:
         """Start or stop every service in a stack."""

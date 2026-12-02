@@ -155,8 +155,8 @@ def test_cleaning_up_through_arcane_answers_as_it_does_through_portainer(both):
     r = client.post(f"/api/instances/{aid}/prune", auth=BASIC, json={})
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True, "spaceReclaimed": 2000, "images": 2, "networks": 0,
-                        "volumes": 0, "errors": []}
-    assert ("volumes", "env-sbx", "prune") not in arcane.actions, "only when asked for"
+                        "volumes": 0, "errors": [], "kept": []}
+    assert not [a for a in arcane.actions if a[2] == "delete"], "only when asked for"
 
 
 def test_what_another_manager_owns_is_refused_through_portainer_whatever_the_page_sent(both):

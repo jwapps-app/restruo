@@ -22,11 +22,15 @@ from .portainer import (
     cannot_recreate_image,
     container_is_down,
     container_name,
+    external_volumes,
+    extract_images,
     helper_kind,
+    interpolate,
     is_restruo_image,
     is_self_critical_image,
     normalize_container,
     normalize_stack,
+    stack_env,
     stack_member,
 )
 
@@ -57,7 +61,23 @@ def stack_row(entry: StackEntry, inventory: Inventory) -> dict:
     row["_owner"] = PORTAINER
     row["_host"] = inventory.hosts.get(endpoint_id, "")
     row["_members"] = [c.get("Id") for c in entry.containers]
+    row["_claims"] = stack_claims(entry)
     return row
+
+
+def stack_claims(entry: StackEntry) -> dict:
+    """For cleanup.py: what this stack needs kept while it has no containers
+    to hold on to it — the images its file names and the volumes it uses
+    without having made them. `complete` is whether that could be read: a
+    stack with containers needs nothing said, since they hold what it uses."""
+    env = stack_env(entry.stack)
+    return {
+        # An image whose variables cannot be resolved is passed on as
+        # written; the repository may still be legible.
+        "images": [interpolate(image, env) or image for image in extract_images(entry.file)],
+        "volumes": external_volumes(entry.file, env),
+        "complete": bool(entry.file.strip()) or bool(entry.containers),
+    }
 
 
 def container_row(endpoint_id: int, container: dict, inventory: Inventory) -> dict:
@@ -109,6 +129,10 @@ async def instance_view(iid: int, name: str, client: PortainerClient) -> dict:
     # Environment names are kept so each row can say where it actually runs.
     view["environments"] = len(inventory.environments)
     view["environmentErrors"] = environment_errors(inventory)
+    # For cleanup.py: which machine each environment is, and whether every
+    # stack could be placed on one.
+    view["_hosts"] = {str(endpoint_id): host for endpoint_id, host in inventory.hosts.items()}
+    view["_unread"] = ["its environments"] if inventory.environments_error else []
     view["stacks"] = [stack_row(entry, inventory) for entry in inventory.stacks]
     view["containers"] = [
         container_row(endpoint_id, container, inventory)

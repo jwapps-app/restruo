@@ -54,16 +54,23 @@ itself before calling it a success. The others answer
 
 | Call | For |
 |------|-----|
-| `POST /agents/{id}/images/prune` with `{"dangling": true}` | Leftover images; `false` when every unused image was asked for |
+| `POST /agents/{id}/images/prune` with `{"dangling": true}` | Leftover (untagged) images. Never with `false` |
 | `GET /agents/{id}/networks`, then `DELETE /agents/{id}/networks/{networkId}` | Networks no container points at, one by one |
-| `GET /agents/{id}/volumes`, `POST /agents/{id}/system/prune` | Unused volumes, only when asked for |
+| `GET /agents/{id}/images` (`id`, `repoTags`, `repoDigests`, `inUse`), then `DELETE /agents/{id}/images/{name}` | Every other image nothing needs, one name at a time, only when asked for |
+| `GET /agents/{id}/volumes` (`name`, `driver`, `inUse`, compose labels), then `DELETE /agents/{id}/volumes/{volumeName}` | Volumes nothing needs, one by one, only when asked for |
+| `GET /agents/{id}/system/df` (`unusedImagesBytes`, `unusedVolumesBytes`) | Before and after, to say how much was freed |
 
-Two of Arcane's own prunes are deliberately not used. `networks/prune` is Docker's, which
-removes the network of a container that is merely stopped, and that container can then
-never start; Restruo lists the networks and the containers and removes only what nothing
-points at. `volumes/prune` leaves named volumes behind, so the general `system/prune` is
-used instead with `volumes: {"mode": "all"}` and every other kind — containers, images,
-networks, build cache — set to `"none"`. It is never asked for anything but volumes.
+Arcane's own prunes are deliberately not used for anything but untagged images.
+`networks/prune` is Docker's, which removes the network of a container that is merely
+stopped, and that container can then never start; Restruo lists the networks and the
+containers and removes only what nothing points at. `images/prune` with `dangling: false`,
+`volumes/prune` and `system/prune` cannot be told to leave alone what a project that was
+brought down still needs, so images and volumes are listed and removed individually
+(`app/cleanup.py`). `force` is never sent: Arcane then answers `409` for anything a
+container still uses, and that is taken as the answer.
+
+An image is removed by name (`…/images/ghcr.io%2Facme%2Fapp:1`), not by id: by id, Docker
+refuses an image that has more than one name unless forced. Verified against v3.2.1.
 
 No project, container or file is created, edited or deleted through Arcane, and Arcane's
 own containers are not stopped or replaced through it.

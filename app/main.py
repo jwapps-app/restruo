@@ -22,6 +22,7 @@ from .actions import Actions
 from .arcane_actions import ArcaneActions
 from .auth import SESSION_COOKIE, SESSION_TTL_SECONDS, LoginLimiter, SessionManager, require_auth
 from .backends import backend_for, client_for, kind_of
+from .cleanup import claims_for_instance
 from .config import AppConfig, load_config
 from .consolidate import consolidate
 from .errors import Refused, describe
@@ -546,7 +547,8 @@ async def get_job(request: Request, job_id: str):
 
 class PruneRequest(BaseModel):
     images: bool = True
-    # Off by default: it deletes the images of stopped stacks too.
+    # The thorough two. Neither takes what a stack that still exists uses,
+    # running or not (cleanup.py).
     allImages: bool = False
     networks: bool = True
     volumes: bool = False
@@ -556,11 +558,20 @@ class PruneRequest(BaseModel):
 async def prune_instance(request: Request, iid: int, body: PruneRequest):
     """Remove unused Docker leftovers on every environment of one instance."""
     client = _get_client(request, iid)
+    claims = None
+    if body.allImages or body.volumes:
+        # A host can be seen by several managers, and a stack stopped in any
+        # of them keeps its images and volumes. So every instance is read
+        # first; if one cannot be, this is refused rather than guessed.
+        sections = await request.app.state.gatherer.sections(
+            [(i, backend_for(c)) for i, c in _manager(request).items()]
+        )
+        claims = claims_for_instance(sections, iid)
     _audit(request, "prune instance %d (images=%s all=%s networks=%s volumes=%s)",
            iid, body.images, body.allImages, body.networks, body.volumes)
     return await _actions(request, client).prune(
-        client, iid, images=body.images, all_images=body.allImages,
-        networks=body.networks, volumes=body.volumes,
+        client, iid, images=body.images or body.allImages, all_images=body.allImages,
+        networks=body.networks, volumes=body.volumes, claims=claims,
     )
 
 

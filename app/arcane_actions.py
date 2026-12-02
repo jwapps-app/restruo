@@ -33,7 +33,7 @@ from .arcane import (
     is_arcane_image,
 )
 from .errors import NotFound, Refused, UpstreamFailed, describe
-from .actions import prune_endpoints
+from .cleanup import prune_endpoints
 from .operations import Job, Operations, Timed, container_key, prune_key, stack_key
 from .outcome import fingerprint
 from .portainer import container_name, is_restruo_image
@@ -304,23 +304,24 @@ class ArcaneActions:
 
     async def prune(
         self, client: ArcaneClient, iid: int, *,
-        images: bool, all_images: bool, networks: bool, volumes: bool,
+        images: bool, all_images: bool, networks: bool, volumes: bool, claims=None,
     ) -> dict:
         """Remove unused Docker leftovers on every host this manager reaches.
         A host whose agent is not connected is named in the errors and the
-        rest are still cleaned."""
+        rest are still cleaned. `claims` says what stacks still need kept
+        (cleanup.py)."""
         try:
             environments = await client.list_environments()
         except Exception as exc:
             raise UpstreamFailed(f"Could not list environments: {describe(exc)}")
-        reachable = [{"Id": e["id"]} for e in environments
+        reachable = [{"Id": e["id"], "Name": e["name"]} for e in environments
                      if e["enabled"] and e["connected"] is not False]
         skipped = [f"{e['name']}: its agent is not connected, so it was not cleaned"
                    for e in environments if e["enabled"] and e["connected"] is False]
         async with self.ops.exclusive(prune_key(iid)):
             summary = await prune_endpoints(
                 client, reachable, images=images, all_images=all_images,
-                networks=networks, volumes=volumes,
+                networks=networks, volumes=volumes, claims=claims,
             )
         summary["errors"].extend(skipped)
         summary["ok"] = not summary["errors"]
