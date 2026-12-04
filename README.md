@@ -219,8 +219,13 @@ An Arcane project gets the same three buttons as a Portainer stack, done by Arca
   deployed* until you start it.
 - **Start** brings it up.
 
-Update badges for Arcane's projects are Arcane's own findings — it already checks the
-registries, with its own logins. **Clean up** works on an Arcane instance as it does on a
+Updates for what an Arcane instance runs are checked the way a Portainer's are: Restruo
+asks Arcane what each container is running and what it was pulled as, and asks the
+registry what the tag holds now. So **Refresh** shows an image pushed a minute ago, not
+only once Arcane has next looked. Arcane's own finding is used where the registry gives
+no answer: a private registry Arcane has a login for and Restruo has not, one that is
+down or rate-limiting, a version tag that is not being watched, or an image Arcane cannot
+show. Those rows say "found by Arcane". **Clean up** works on an Arcane instance as it does on a
 Portainer one, with the same choices and the same care: a stopped container's network is
 kept. [What it asks of Arcane](docs/arcane-api.md) is written down, with the API
 description it was built from.

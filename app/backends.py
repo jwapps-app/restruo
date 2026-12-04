@@ -152,9 +152,10 @@ class ArcaneBackend(Backend):
         inventory = await self._read(result, {})
         if inventory is not None:
             result.update(arcane.arcane_check(inventory))
-            # Arcane judges a tag as a whole; whether the image this host
-            # runs changed is looked up before anything is called an update.
-            await checker.confirm_arcane(self.client, result)
+            # The registries are asked directly, as for a Portainer, so a
+            # check is as fresh as the moment it runs and not as Arcane's
+            # last look; Arcane's own finding stands where they give no answer.
+            await checker.check_arcane(self.client, result)
         return result
 
     async def host_of(self, endpoint_id) -> str:

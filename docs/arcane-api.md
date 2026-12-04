@@ -22,7 +22,8 @@ These are all a dashboard or an update check makes; they are `GET`s and change n
 | `GET /agents` | The environments (Docker hosts) this manager reaches. `id` `"0"` is the manager's own host |
 | `GET /agents/{id}/projects` | The compose projects Arcane holds for one environment, with what Arcane found when it last checked their images |
 | `GET /agents/{id}/containers?includeInternal=true&includeHidden=true` | Every container on that host, so the ones that belong to no project can be shown and so the same container can be recognised when Portainer reports it too |
-| `GET /agents/{id}/system/docker/info` | The host's own name (`Name`), when the environment does not carry one |
+| `GET /agents/{id}/system/docker/info` | The host's own name (`Name`), when the environment does not carry one, and its platform (`OSType`, `Architecture`) |
+| `GET /agents/{id}/images/{id or name}` (`id`, `repoDigests`, `os`, `architecture`) | What a container is running, so the registry can be asked whether its tag now holds something else |
 
 Lists are paged (`start`, `limit`); Restruo asks for 100 at a time and follows
 `pagination.hasNextPage`. Errors arrive as `application/problem+json`
@@ -106,8 +107,12 @@ labels that say which project it belongs to and where that was deployed from, an
 - **Whether a project is running** comes from its containers on the host, not from
   Arcane's `status` word, so a project reads the same as a Portainer stack in the same
   state. Arcane's word is passed along as `managerStatus`.
-- **Whether there is an update** comes from Arcane's own check, not a second one by
-  Restruo: an image Arcane has not checked is reported as unknown, with that reason.
+- **Whether there is an update** is asked of the registry directly, as for a Portainer's
+  hosts, so it is as fresh as the check and not as Arcane's last look. Arcane's own
+  finding (`updateInfo`) is used where the registry gives no answer — a login only Arcane
+  has, a registry that is down or rate-limiting, a version tag that is not watched, an
+  image that cannot be inspected — and an update it reports is then kept only where this
+  host's image changed. Restruo never asks Arcane to run a check of its own.
 - **Who owns a project** comes from the directory it was deployed from. Arcane says
   where it keeps its projects (`projectsRoot`), and Restruo learns that from it.
 

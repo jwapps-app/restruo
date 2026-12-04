@@ -140,6 +140,8 @@ class FakeArcaneServer:
         self.images: dict[str, list[dict]] = {}
         self.volumes: dict[str, list[dict]] = {}
         self.bodies: list[tuple[str, dict]] = []
+        # Images looked at one by one: (environment, id or name).
+        self.inspected: list[tuple[str, str]] = []
         self.page_sizes: list[int] = []
 
     def add_environment(self, env_id: str, name: str, *, hostname: str | None = None, **extra):
@@ -280,6 +282,19 @@ class FakeArcaneServer:
                                                  **self.docker_info.get(env_id, {})})
             if what == "networks":
                 return page(self.networks.get(env_id, []))
+            if parts[2] == "images" and len(parts) >= 4 and request.method == "GET" \
+                    and parts[3] not in ("updates", "counts", "builds", "patches", "search"):
+                # Inspect, by id or by any of its names.
+                ref = "/".join(parts[3:])
+                image = next((i for i in self.images.get(env_id, [])
+                              if ref == i["id"] or ref in i["repoTags"]), None)
+                if image is None:
+                    return problem(404, "Not Found", f"No such image: {ref}")
+                self.inspected.append((env_id, ref))
+                return httpx.Response(200, json={"success": True, "data": {
+                    "id": image["id"], "repoTags": image["repoTags"],
+                    "repoDigests": image["repoDigests"], "os": image.get("os", "linux"),
+                    "architecture": image.get("architecture", "amd64"), "size": image["size"]}})
             if what == "images" and request.method == "GET":
                 return page([{**i, "inUse": self._image_in_use(env_id, i)}
                              for i in self.images.get(env_id, [])])

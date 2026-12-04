@@ -371,6 +371,25 @@ class ArcaneClient:
             raise
         return True
 
+    async def get_image_info(self, environment_id: str, image: str) -> dict:
+        """One image on the host, by id or by name, in the shape Docker's own
+        inspect gives it: its id, the registry digests it was pulled as, and
+        the platform it is for. What the update check needs to ask a
+        registry about it directly, as it does for a Portainer's hosts."""
+        if not (_IMAGE_ID_RE.fullmatch(image or "") or _IMAGE_NAME_RE.fullmatch(image or "")):
+            raise ValueError(f"Not an image reference: {str(image)[:80]!r}")
+        body = await self._get(f"/agents/{environment_id}/images/{quote(image, safe=':')}")
+        data = body.get("data") if isinstance(body.get("data"), dict) else body
+
+        def text(key: str) -> str:
+            return data.get(key) if isinstance(data.get(key), str) else ""
+
+        def names(key: str) -> list[str]:
+            return [n for n in data.get(key) or [] if isinstance(n, str)]
+
+        return {"Id": text("id"), "RepoTags": names("repoTags"), "RepoDigests": names("repoDigests"),
+                "Os": text("os"), "Architecture": text("architecture"), "Variant": text("variant")}
+
     async def list_images(self, environment_id: str) -> list[dict]:
         return [
             {"Id": i["id"],
@@ -696,9 +715,10 @@ def _short(digest) -> str:
 
 
 def image_verdict(image: str, info: dict | None) -> dict:
-    """Arcane's finding about one image, in the checker's words. Arcane
-    already asks the registries — with its own logins for the private ones —
-    so its answer is read rather than the question asked twice."""
+    """Arcane's finding about one image, in the checker's words. It is the
+    answer of last resort: the registry is asked directly first
+    (UpdateChecker.check_arcane), and this stands where the registry gives
+    none — a private one only Arcane has a login for, say."""
     if not info:
         return {"image": image, "status": status.UNKNOWN,
                 "detail": "Arcane has not checked this image"}
@@ -724,7 +744,7 @@ def second_look(image: str, info: dict | None, containers: list[dict],
     Arcane compares whole tags. On a multi-platform image that is the index,
     which is republished when any platform's image changes, so "update" can
     mean "an image this host would never run was rebuilt". Whether this
-    host's image changed is settled by UpdateChecker.confirm_arcane.
+    host's image changed is settled by UpdateChecker.check_arcane.
 
     A container whose tag has since been pulled onto another image is listed
     by id, not name; its name is the reference Arcane tracks that digest under.
@@ -777,6 +797,8 @@ def arcane_check(inventory: ArcaneInventory) -> dict:
             "_dir": entry.project["path"],
             "_environment": entry.environment_id,
             "_verify": verify,
+            # What runs it, for asking the registry directly.
+            "_containers": entry.containers,
         })
     containers = []
     for environment_id, container in inventory.loose:
@@ -788,6 +810,7 @@ def arcane_check(inventory: ArcaneInventory) -> dict:
             _labels=container["Labels"],
             _environment=environment_id,
             _verify=second_look(container["Image"], container["update"], [container]),
+            _containers=[container],
         )
         containers.append(row)
     result = {"stacks": stacks, "containers": containers, "_roots": sorted(inventory.roots)}

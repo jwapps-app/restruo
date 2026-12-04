@@ -316,7 +316,9 @@ async def test_arcanes_finding_stands_when_the_host_does_not_say_what_it_is():
 
 
 @pytest.mark.asyncio
-async def test_a_registry_is_asked_only_about_what_arcane_calls_an_update():
+async def test_a_version_tag_nobody_watches_is_not_asked_about_when_arcane_sees_no_update():
+    """Version tags are left to Arcane unless RESTRUO_CHECK_VERSION_TAGS is set
+    (test_arcane_direct.py has the floating ones, which are always asked about)."""
     server = docker_apps()
     for container in server.containers["env-apps"]:
         container["updateInfo"] = {"hasUpdate": False, "error": ""}

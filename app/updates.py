@@ -132,10 +132,19 @@ class UpdateChecker:
             return None
         return platform_of(info.get("Os"), info.get("Architecture"), info.get("Variant"))
 
-    async def confirm_arcane(self, client, result: dict) -> None:
-        """Take a second look at the updates Arcane reports (see
-        arcane.second_look) and keep the ones that change this host's image.
-        Arcane's finding stands wherever the registry cannot settle it."""
+    async def check_arcane(self, client, result: dict) -> None:
+        """Ask the registries about what an Arcane manager runs, as is done
+        for a Portainer's hosts: Arcane says what is running and what it was
+        pulled as, and the registry says what the tag holds now. So an image
+        pushed a minute ago shows on the next check, not after Arcane's own
+        next look, which may be hours away.
+
+        Arcane's own finding (arcane.image_verdict) stands where the registry
+        gives no answer: a private registry Restruo has no login for and
+        Arcane does, one that is down or rate-limiting, a version tag that is
+        not being watched, an image that cannot be inspected. An update it
+        reports is then given the second look it always had (see
+        arcane.second_look), and kept only where this host's image changed."""
         platforms: dict = {}
         semaphore = asyncio.Semaphore(6)
 
@@ -159,17 +168,50 @@ class UpdateChecker:
             if same:
                 verdict.update(status=STATUS_UP_TO_DATE, detail=REPUBLISHED)
 
+        def ref_of(container: dict) -> str:
+            return container.get("Image") or ""
+
+        async def judge(verdict: dict, containers: list[dict], hint: dict | None,
+                        environment_id) -> None:
+            if containers:
+                async with semaphore:
+                    mine = await self._check_image(
+                        client, environment_id, verdict["image"], containers, ref_of)
+                if self._registry_answered(mine):
+                    for key in ("detail", "rebuild"):
+                        verdict.pop(key, None)
+                    verdict.update({k: v for k, v in mine.items() if k != "image"})
+                    return
+            if hint:
+                await settle(verdict, hint, environment_id)
+
         jobs = []
         for stack in result.get("stacks", []):
-            for index, hint in (stack.get("_verify") or {}).items():
-                jobs.append(settle(stack["images"][index], hint, stack.get("_environment")))
+            hints = stack.get("_verify") or {}
+            for index, verdict in enumerate(stack["images"]):
+                if verdict["status"] == STATUS_NOT_DEPLOYED:
+                    continue  # nothing of it on the host to compare with
+                jobs.append(judge(verdict, stack.get("_containers") or [], hints.get(index),
+                                  stack.get("_environment")))
         for container in result.get("containers", []):
-            if container.get("_verify"):
-                jobs.append(settle(container, container["_verify"], container.get("_environment")))
+            jobs.append(judge(container, container.get("_containers") or [],
+                              container.get("_verify"), container.get("_environment")))
         await asyncio.gather(*jobs)
         for stack in result.get("stacks", []):
             stack["updatesAvailable"] = sum(
                 1 for image in stack["images"] if image["status"] == STATUS_UPDATE_AVAILABLE)
+
+    @staticmethod
+    def _registry_answered(verdict: dict) -> bool:
+        """Whether a verdict of Restruo's own is the registry's answer, and so
+        better than a manager's: what it says now, rather than when the
+        manager last looked."""
+        if verdict["status"] in (STATUS_UP_TO_DATE, STATUS_UPDATE_AVAILABLE, STATUS_LOCAL):
+            return True
+        # Pinned to a digest names one exact image; a version tag that is not
+        # watched is a choice of what to ask, and the manager may have asked.
+        ref = parse_image_ref(verdict["image"])
+        return verdict["status"] == STATUS_PINNED and ref is not None and bool(ref.pinned_digest)
 
     async def _remote_digest(self, ref) -> str:
         key = (ref.registry, ref.repository, ref.tag)
