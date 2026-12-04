@@ -4,3 +4,7 @@ httpx>=0.28.1,<1.0
 PyYAML>=6.0.3,<7.0
 # Imported directly (models and validators), not only through FastAPI.
 pydantic>=2.11,<3.0
+# Pulled in by FastAPI. 1.46.0 changed get_logger(), which FastAPI 0.165
+# still calls the old way, and every request then fails. Lift this once a
+# FastAPI release calls it the new way.
+opentelemetry-api<1.46
