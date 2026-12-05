@@ -363,6 +363,26 @@ it carries over when a host moves from Portainer to Arcane. Marks are kept in
 restarts and redeploys. Marking changes how Restruo shows a container and nothing on the
 host.
 
+## Managers and Apps
+
+The switch beside the filter lays the page out one of two ways. **Managers**, the
+default, shows each Portainer or Arcane with what runs under it. **Apps** puts together
+whatever runs on two or more hosts under the same name: every copy of a `monitoring`
+stack, every `arcane-agent`, each as one group with a row per host. Everything that runs
+on a single host is listed after the groups, under *On one host only*.
+
+A group's header counts what is down, what has an update and what could not be checked
+across all its hosts. When the copies do not all run the same images it says how many
+differ, and pointing at that says which hosts run what. Its *Update all* updates the
+copies that have an update, each through its own manager, as that row's own button
+would; hands off, an application's own containers and everything else the server
+refuses are refused here too. A manager that could not be read is left out, and the
+page says so.
+
+Nothing is stored for this: the groups are worked out from what is on the page each
+time, so a new host's `monitoring` joins its group by itself. Which layout was chosen is
+remembered in the browser.
+
 ## Updating Portainer and its agents
 
 Portainer cannot recreate these two itself. It relays every command for an agent

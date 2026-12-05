@@ -118,6 +118,13 @@
   .result-msg.ok { color: var(--ok); }
   .result-msg.err { color: var(--err); }
   .greyed { opacity: .45; }
+  /* Managers | Apps: how the page is laid out. */
+  #view-switch { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  #view-switch button { border: 0; border-radius: 0; padding: 7px 12px; background: var(--panel); }
+  #view-switch button + button { border-left: 1px solid var(--border); }
+  #view-switch button.on { background: var(--accent); color: var(--accent-text); }
+  .badge.drift { color: var(--warn); cursor: help; }
+  .group-note { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
   /* Stopped, and marked as meant to be: there, but not asking for attention. */
   .badge.rest { color: var(--muted); }
   tr.resting td:not(:last-child) { opacity: .5; }
@@ -219,6 +226,10 @@
     <h1 id="title">Restruo <span>Portainer stack updater</span></h1>
   </div>
   <input id="search" type="search" placeholder="Filter stacks…">
+  <div id="view-switch" role="group" aria-label="Lay the page out by">
+    <button type="button" data-view="managers" title="Each manager, with what runs under it">Managers</button>
+    <button type="button" data-view="apps" title="What runs on two or more hosts, together: every copy of “monitoring” in one place">Apps</button>
+  </div>
   <button id="settings-btn" title="Manage the Portainer and Arcane instances Restruo reads">⚙ Instances</button>
   <button id="refresh" class="primary" title="Reload stacks and scan registries for updates">Refresh</button>
 </header>
@@ -315,6 +326,12 @@
   let data = [];                                          // GET /api/stacks
   let updates = { checkedAt: null, instances: [] };       // GET /api/updates
   const expanded = new Set();  // instances start collapsed; user opens what they need
+  // "managers": each manager with what runs under it. "apps": what runs on
+  // several hosts, together. Remembered in this browser only.
+  const VIEWS = ["managers", "apps"];
+  let view = "managers";
+  try { if (VIEWS.includes(localStorage.getItem("restruo.view"))) view = localStorage.getItem("restruo.view"); }
+  catch { /* storage refused: the default */ }
   // What each button is doing right now, by row key (or "<iid>:prune",
   // "<iid>:all" for an instance's own buttons):
   //   { action, phase: "busy" | "ok" | "err" | "settled", label, message }
@@ -420,7 +437,9 @@
     const iid = inst.instance.id;
     // Which manager the row's buttons go through, for wording.
     const via = { manager: inst.instance.kind || "portainer",
-                  managerLabel: inst.instance.kindLabel || "Portainer" };
+                  managerLabel: inst.instance.kindLabel || "Portainer",
+                  // Whether bulk updates may go through this manager at all.
+                  canAct: !!inst.reachable && inst.instance.canAct !== false };
     const where = (r) => r.endpointId == null ? "" : `?endpointId=${encodeURIComponent(r.endpointId)}`;
     const stacks = inst.stacks.map((s) => {
       const info = updateInfoFor(iid, s.id);
@@ -613,10 +632,12 @@
     return ` <span class="badge unk" title="${esc(why)}">? unchecked</span>`;
   }
 
-  function rowHtml(e, multiEnv) {
+  // hostFirst: in a group every row has the same name, so the host is what
+  // tells them apart and leads the row.
+  function rowHtml(e, multiEnv, hostFirst = false) {
     const r = e.row;
     const isStack = e.kind === "stack";
-    const envTag = multiEnv && r.environment
+    const envTag = !hostFirst && multiEnv && r.environment
       ? ` <span class="env-tag" title="The host it runs on">${esc(r.environment)}</span>` : "";
     // Whose it is: the manager that deployed it, and so the only one that
     // may change it.
@@ -654,7 +675,7 @@
       : `<td class="when hide-sm"${r.down ? ' style="color:var(--err)"' : ""}>${esc(r.state)}</td>`;
     return `
           <tr${r.stoppedAsExpected ? ' class="resting"' : ""}>
-            <td><strong>${esc(e.name)}</strong>${envTag}${ownerTag}${lockTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
+            <td><strong>${esc(hostFirst ? hostOf(e) : e.name)}</strong>${envTag}${ownerTag}${lockTag}${downBadge}${updBadge}${unknownBadge(e)}</td>
             <td class="hide-sm"><span class="type-tag">${type}</span></td>
             <td class="images hide-sm">${images}</td>
             ${when}
@@ -674,10 +695,34 @@
     const focusKey = document.activeElement && root.contains(document.activeElement)
       ? document.activeElement.dataset.fk : null;
     root.innerHTML = "";
-    // Always by name: the environment is a label, not a grouping — a list
-    // that isn't strictly A–Z is hard to scan.
-    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    if (view === "apps") renderApps(filter, root);
+    else renderManagers(filter, root);
+    if (focusKey) {
+      const again = [...root.querySelectorAll("[data-fk]")].find((el) => el.dataset.fk === focusKey);
+      if (again && !again.disabled) again.focus();
+    }
+  }
 
+  // Always by name: the environment is a label, not a grouping — a list
+  // that isn't strictly A–Z is hard to scan.
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+
+  // A section that opens and closes, as an instance's and a group's do.
+  function makeToggle(section, key) {
+    const header = $(".instance-header", section);
+    const toggle = (ev) => {
+      if (ev.target.closest("button")) return;
+      expanded.has(key) ? expanded.delete(key) : expanded.add(key);
+      section.classList.toggle("collapsed");
+      header.setAttribute("aria-expanded", String(!section.classList.contains("collapsed")));
+    };
+    header.addEventListener("click", toggle);
+    header.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(ev); }
+    });
+  }
+
+  function renderManagers(filter, root) {
     for (const inst of data) {
       const iid = inst.instance.id;
       // Only worth labelling when this Portainer manages more than one.
@@ -746,22 +791,127 @@
             `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-all" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|all"${updatingAll ? " disabled" : ""}>${updatingAll ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
         </div>${staleNote}${versionNote}${envNote}${body}`;
 
-      const header = $(".instance-header", section);
-      const toggle = (ev) => {
-        if (ev.target.closest("button")) return;
-        expanded.has(iid) ? expanded.delete(iid) : expanded.add(iid);
-        section.classList.toggle("collapsed");
-        header.setAttribute("aria-expanded", String(!section.classList.contains("collapsed")));
-      };
-      header.addEventListener("click", toggle);
-      header.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(ev); }
-      });
+      makeToggle(section, iid);
       root.appendChild(section);
     }
-    if (focusKey) {
-      const again = [...root.querySelectorAll("[data-fk]")].find((el) => el.dataset.fk === focusKey);
-      if (again && !again.disabled) again.focus();
+  }
+
+  // --- by app ------------------------------------------------------------------
+  // The same stack or container on two or more hosts — monitoring, the agents —
+  // shown once, with a row for each host. Nothing is stored and nothing is
+  // decided here: each row is the row the Managers view shows, its buttons go
+  // through its own manager, and the server refuses whatever it would refuse
+  // there. Only what is shown together changes.
+
+  const hostOf = (e) => e.row.host || e.row.environment || "";
+
+  // What a row runs, as one string: what tells copies of the same thing apart.
+  const imagesOf = (e) => [...e.images].sort().join(", ");
+
+  function appGroups() {
+    const byKey = new Map();
+    for (const inst of data) {
+      if (!inst.reachable) continue;
+      for (const e of entriesOf(inst)) {
+        const key = `${e.kind}:${e.name}`;
+        if (!byKey.has(key)) byKey.set(key, []);
+        byKey.get(key).push(e);
+      }
+    }
+    const groups = [], rest = [];
+    for (const [key, members] of byKey) {
+      const hosts = new Set(members.map((e) => hostOf(e).toLowerCase()));
+      if (hosts.size >= 2) {
+        const byHost = (a, b) => hostOf(a).localeCompare(hostOf(b), undefined, { sensitivity: "base", numeric: true });
+        groups.push({ key, kind: members[0].kind, name: members[0].name, members: members.sort(byHost), hosts: hosts.size });
+      } else {
+        rest.push(...members);
+      }
+    }
+    return { groups: groups.sort(byName), rest: rest.sort(byName) };
+  }
+
+  // Copies that run something different from the rest: said, not split off.
+  function driftOf(members) {
+    const variants = new Map();
+    for (const e of members) {
+      const k = imagesOf(e);
+      if (!variants.has(k)) variants.set(k, []);
+      variants.get(k).push(hostOf(e));
+    }
+    if (variants.size < 2) return null;
+    const sorted = [...variants].sort((a, b) => b[1].length - a[1].length);
+    const odd = members.length - sorted[0][1].length;
+    return {
+      odd,
+      title: sorted.map(([imgs, hosts]) => `${imgs || "—"}\n  ${hosts.join(", ")}`).join("\n\n"),
+    };
+  }
+
+  // `members` are the rows a filter leaves; `all` is the whole group, which
+  // the header counts, as an instance's header does.
+  function groupSection({ key, title, sub, members, all, open, hostFirst, opKey }) {
+    const updCount = all.reduce((n, e) => n + e.updates, 0);
+    const downCount = all.reduce((n, e) => n + e.down, 0);
+    const unchecked = all.filter((e) => e.unknown.length);
+    const unknownReasons = unchecked.flatMap((e) =>
+      e.unknown.map((i) => `${hostFirst ? hostOf(e) : e.name} — ${i.image}: ${i.detail || "could not check"}`));
+    const drift = hostFirst ? driftOf(all) : null;
+    const updating = ops.has(opKey);
+    const canUpdate = all.some((e) => e.canAct);
+    const section = document.createElement("section");
+    section.className = "instance" + (open ? "" : " collapsed");
+    section.innerHTML = `
+      <div class="instance-header" role="button" tabindex="0" data-fk="${esc(key)}|header" aria-expanded="${open}" aria-label="${esc(title)}: ${open ? "collapse" : "expand"}">
+        <span class="caret" aria-hidden="true">▼</span>
+        <h2>${esc(title)}</h2>
+        <span class="count">${sub}</span>
+        ${downCount ? `<span class="badge err">● ${downCount} down</span>` : ""}
+        ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
+        ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
+        ${drift ? `<span class="badge drift" title="${esc("Not every copy runs the same thing:\n\n" + drift.title)}">≠ ${drift.odd} of ${all.length} differ</span>` : ""}
+        ${canUpdate ? `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-group" data-group="${esc(key)}" data-fk="${esc(key)}|all"${updating ? " disabled" : ""}>${updating ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
+      </div>
+      <div class="stack-body"><table>
+        <thead><tr><th>${hostFirst ? "Host" : "Stack / container"}</th><th class="hide-sm">Type</th><th class="hide-sm">Images</th>
+        <th class="hide-sm">Updated</th><th></th></tr></thead>
+        <tbody>${members.map((e) => rowHtml(e, true, hostFirst)).join("")}</tbody></table></div>`;
+    makeToggle(section, key);
+    return section;
+  }
+
+  const REST_KEY = "g:rest";
+
+  function renderApps(filter, root) {
+    const { groups, rest } = appGroups();
+    // A group counts only what could be read: say what could not.
+    const missing = data.filter((i) => !i.reachable).map((i) => i.instance.name);
+    const note = document.createElement("p");
+    note.className = "group-note";
+    note.textContent = (groups.length
+      ? `${plural(groups.length, "thing")} running on two or more hosts, each shown once with a row per host.`
+      : "Nothing runs on more than one host.") +
+      (missing.length ? ` Not included, as it could not be read: ${missing.join(", ")}.` : "");
+    root.appendChild(note);
+    for (const g of groups) {
+      const shown = g.members.filter((e) => matches(e, filter));
+      if (filter && !shown.length) continue;
+      const key = `g:${g.key}`;
+      root.appendChild(groupSection({
+        key, title: g.name, members: shown, all: g.members, hostFirst: true, opKey: `${key}:all`,
+        open: !!(filter || expanded.has(key)),
+        sub: `${g.kind} · ${plural(g.hosts, "host")}`,
+      }));
+    }
+    const shownRest = rest.filter((e) => matches(e, filter));
+    if (shownRest.length) {
+      const stacks = shownRest.filter((e) => e.kind === "stack").length;
+      const ctrs = shownRest.length - stacks;
+      root.appendChild(groupSection({
+        key: REST_KEY, title: "On one host only", members: shownRest, all: rest, hostFirst: false,
+        opKey: `${REST_KEY}:all`, open: !!(filter || expanded.has(REST_KEY)),
+        sub: [stacks && plural(stacks, "stack"), ctrs && plural(ctrs, "container")].filter(Boolean).join(" · "),
+      }));
     }
   }
 
@@ -1177,8 +1327,20 @@
     runPower(entry, verb);  // starting is harmless — no confirmation
   }
 
-  async function updateAll(inst) {
-    const iid = inst.instance.id;
+  function updateAll(inst) {
+    return bulkUpdate(`${inst.instance.id}:all`, inst.instance.name, entriesOf(inst));
+  }
+
+  function updateGroup(groupKey) {
+    const { groups, rest } = appGroups();
+    if (groupKey === REST_KEY) return bulkUpdate(`${REST_KEY}:all`, "On one host only", rest);
+    const g = groups.find((x) => `g:${x.key}` === groupKey);
+    if (g) return bulkUpdate(`${groupKey}:all`, `${g.name}, on every host`, g.members);
+  }
+
+  // Each entry is updated through its own manager, exactly as its own button
+  // would; this only chooses which and how many at once.
+  async function bulkUpdate(opKey, where, candidates) {
     if (!updates.checkedAt) {
       await notice("No update check yet",
         "Hit “Refresh” first so the registries get scanned — “Update all” only redeploys stacks and containers that actually have an update available.");
@@ -1189,19 +1351,19 @@
     // update: its database upgrade is one-way, so it gets its own click and
     // its own warning.
     const filter = currentFilter();
-    const flagged = entriesOf(inst).filter((e) =>
-      e.updates && matches(e, filter) && !isBusy(e.key) && !e.row.readOnly &&
+    const flagged = candidates.filter((e) =>
+      e.updates && e.canAct && matches(e, filter) && !isBusy(e.key) && !e.row.readOnly &&
       !e.row.updateProtected && e.row.helper !== "portainer");
     if (!flagged.length) {
-      await notice("All up to date", `Nothing on “${inst.instance.name}” has an update available.`);
+      await notice("All up to date", `Nothing in “${where}” has an update available.`);
       return;
     }
     const yes = await confirmModal(
-      `Update ${flagged.length} on “${inst.instance.name}”?`,
+      `Update ${flagged.length} in “${where}”?`,
       `Only the ${plural(flagged.length, "item")} with an update available will be repulled and redeployed. ` +
       `A redeploy takes about a minute each; ${UPDATE_ALL_CONCURRENCY} run at a time.`);
     if (!yes) return;
-    setOp(`${iid}:all`, { action: "all", phase: "busy" });
+    setOp(opKey, { action: "all", phase: "busy" });
     // Portainer deploys different stacks concurrently without conflict, and
     // each redeploy takes about a minute — sequentially, twenty stacks is
     // twenty minutes. Capped so a NAS isn't asked to pull everything at once.
@@ -1218,7 +1380,7 @@
     // mid-deploy would cut that deploy off.
     await runPool(flagged.filter((e) => e.row.helper !== "agent"));
     await runPool(flagged.filter((e) => e.row.helper === "agent"));
-    ops.delete(`${iid}:all`);
+    ops.delete(opKey);
     render();
   }
 
@@ -1232,6 +1394,7 @@
     const btn = e.target.closest("button[data-act]");
     if (!btn || btn.disabled) return;
     const act = btn.dataset.act;
+    if (act === "update-group") { updateGroup(btn.dataset.group); return; }
     if (act === "cleanup" || act === "update-all") {
       const inst = data.find((i) => i.instance.id === Number(btn.dataset.iid));
       if (inst) (act === "cleanup" ? runCleanup : updateAll)(inst);
@@ -1452,6 +1615,22 @@
 
   $("#refresh").addEventListener("click", () => { refresh(); backgroundCheck(); });
   $("#search").addEventListener("input", render);
+
+  function showView() {
+    for (const b of document.querySelectorAll("#view-switch button")) {
+      b.classList.toggle("on", b.dataset.view === view);
+      b.setAttribute("aria-pressed", String(b.dataset.view === view));
+    }
+  }
+  $("#view-switch").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-view]");
+    if (!b || b.dataset.view === view) return;
+    view = b.dataset.view;
+    try { localStorage.setItem("restruo.view", view); } catch { /* private mode: not remembered */ }
+    showView();
+    render();
+  });
+  showView();
 
   function loadUiConfig() {
     api("/api/ui-config").then((cfg) => {
