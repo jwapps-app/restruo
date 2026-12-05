@@ -123,7 +123,7 @@
   #view-switch button { border: 0; border-radius: 0; padding: 7px 12px; background: var(--panel); }
   #view-switch button + button { border-left: 1px solid var(--border); }
   #view-switch button.on { background: var(--accent); color: var(--accent-text); }
-  .badge.drift { color: var(--warn); cursor: help; }
+  .badge.drift { color: var(--warn); cursor: pointer; }
   .group-note { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
   /* Stopped, and marked as meant to be: there, but not asking for attention. */
   .badge.rest { color: var(--muted); }
@@ -214,7 +214,11 @@
     .update-btn, .update-all-btn, .cleanup-btn { padding: 6px 10px; }
     .more-btn { padding: 6px 8px; }
     header { padding: 10px 12px; gap: 8px; }
-    .instance-header { padding: 10px 12px; gap: 8px; }
+    .instance-header { padding: 10px 12px; gap: 6px 8px; }
+    /* The name takes the first line; counts, badges and buttons wrap under
+       it, with the buttons kept to the right. */
+    .instance-header h2 { flex: 1 0 calc(100% - 30px); }
+    .instance-header button:first-of-type { margin-left: auto; }
     .result-msg { max-width: 140px; white-space: normal; }
   }
 </style>
@@ -436,7 +440,7 @@
   function entriesOf(inst) {
     const iid = inst.instance.id;
     // Which manager the row's buttons go through, for wording.
-    const via = { manager: inst.instance.kind || "portainer",
+    const via = { iid, instanceName: inst.instance.name, manager: inst.instance.kind || "portainer",
                   managerLabel: inst.instance.kindLabel || "Portainer",
                   // Whether bulk updates may go through this manager at all.
                   canAct: !!inst.reachable && inst.instance.canAct !== false };
@@ -711,7 +715,8 @@
   function makeToggle(section, key) {
     const header = $(".instance-header", section);
     const toggle = (ev) => {
-      if (ev.target.closest("button")) return;
+      // A button, or a badge that opens its own details, is not a click on the header.
+      if (ev.target.closest("button, .badge.unk, .badge.drift")) return;
       expanded.has(key) ? expanded.delete(key) : expanded.add(key);
       section.classList.toggle("collapsed");
       header.setAttribute("aria-expanded", String(!section.classList.contains("collapsed")));
@@ -803,7 +808,16 @@
   // through its own manager, and the server refuses whatever it would refuse
   // there. Only what is shown together changes.
 
-  const hostOf = (e) => e.row.host || e.row.environment || "";
+  // A host's own name — unless it is only what Docker calls the machine it
+  // runs on, as a Portainer on a NAS does ("local"); then the manager's name
+  // is the one that tells it apart.
+  const GENERIC_HOSTS = new Set(["", "local", "localhost", "primary"]);
+  const hostOf = (e) => {
+    const h = String(e.row.host || e.row.environment || "");
+    return GENERIC_HOSTS.has(h.toLowerCase()) ? e.instanceName || h : h;
+  };
+  // Which machine a row is on: the same name under two managers is two machines.
+  const machineOf = (e) => `${e.iid}|${hostOf(e).toLowerCase()}`;
 
   // What a row runs, as one string: what tells copies of the same thing apart.
   const imagesOf = (e) => [...e.images].sort().join(", ");
@@ -820,7 +834,7 @@
     }
     const groups = [], rest = [];
     for (const [key, members] of byKey) {
-      const hosts = new Set(members.map((e) => hostOf(e).toLowerCase()));
+      const hosts = new Set(members.map(machineOf));
       if (hosts.size >= 2) {
         const byHost = (a, b) => hostOf(a).localeCompare(hostOf(b), undefined, { sensitivity: "base", numeric: true });
         groups.push({ key, kind: members[0].kind, name: members[0].name, members: members.sort(byHost), hosts: hosts.size });
@@ -844,7 +858,7 @@
     const odd = members.length - sorted[0][1].length;
     return {
       odd,
-      title: sorted.map(([imgs, hosts]) => `${imgs || "—"}\n  ${hosts.join(", ")}`).join("\n\n"),
+      title: sorted.map(([imgs, hosts]) => `${hosts.join(", ")}:\n  ${(imgs || "—").split(", ").join("\n  ")}`).join("\n\n"),
     };
   }
 
@@ -869,7 +883,7 @@
         ${downCount ? `<span class="badge err">● ${downCount} down</span>` : ""}
         ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
         ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
-        ${drift ? `<span class="badge drift" title="${esc("Not every copy runs the same thing:\n\n" + drift.title)}">≠ ${drift.odd} of ${all.length} differ</span>` : ""}
+        ${drift ? `<span class="badge drift" title="${esc(drift.title)}">≠ ${drift.odd} of ${all.length} differ</span>` : ""}
         ${canUpdate ? `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-group" data-group="${esc(key)}" data-fk="${esc(key)}|all"${updating ? " disabled" : ""}>${updating ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
       </div>
       <div class="stack-body"><table>
@@ -1385,6 +1399,12 @@
   }
 
   document.addEventListener("click", async (e) => {
+    const driftBadge = e.target.closest(".badge.drift");
+    if (driftBadge) {
+      e.stopPropagation();  // don't collapse the group we're inspecting
+      await notice("Not every copy runs the same thing", driftBadge.title);
+      return;
+    }
     const unkBadge = e.target.closest(".badge.unk, .img-line.unk");
     if (unkBadge && unkBadge.title) {
       e.stopPropagation();  // don't collapse the instance we're inspecting
