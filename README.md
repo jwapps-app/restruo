@@ -372,8 +372,11 @@ stack, every `arcane-agent`, each as one group with a row per host. Everything t
 on a single host is listed after the groups, under *On one host only*.
 
 A group's header counts what is down, what has an update and what could not be checked
-across all its hosts. When the copies do not all run the same images it says how many
-differ, and pointing at that says which hosts run what. Its *Update all* updates the
+across all its hosts. When some copies run the same image on another tag (an agent on
+`:lts` where the rest follow `:latest`) it says how many, and pointing at that says which
+hosts follow which tag. *Update all* never fixes that, as each copy only follows its own
+tag. Copies that run other images altogether, like a central `monitoring` stack beside
+small exporter ones, are taken as set up that way on purpose and not counted. Its *Update all* updates the
 copies that have an update, each through its own manager, as that row's own button
 would; hands off, an application's own containers and everything else the server
 refuses are refused here too. A manager that could not be read is left out, and the
