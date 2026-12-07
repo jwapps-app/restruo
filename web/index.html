@@ -17,12 +17,14 @@
     --bg: #f5f6f8; --panel: #ffffff; --text: #1a1d21; --muted: #6b7280;
     --border: #e2e5ea; --accent: #2563eb; --accent-text: #ffffff;
     --ok: #16a34a; --err: #dc2626; --warn: #d97706; --badge-bg: #eef2f7;
+    --clean: #7c3aed; --clean-bg: #7c3aed;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #0f1216; --panel: #171b21; --text: #e6e9ee; --muted: #8b93a1;
       --border: #262c35; --accent: #3b82f6; --accent-text: #ffffff;
       --ok: #22c55e; --err: #ef4444; --warn: #f59e0b; --badge-bg: #1f2630;
+      --clean: #a78bfa; --clean-bg: #7c3aed;
     }
   }
   * { box-sizing: border-box; }
@@ -73,6 +75,12 @@
   .badge.err { color: var(--err); }
   .badge.upd { color: var(--accent); font-weight: 600; }
   .badge.unk { color: var(--warn); cursor: pointer; }
+  /* Something worth cleaning up: said as an update is, in a colour of its own. */
+  .badge.clean { color: var(--clean); font-weight: 600; cursor: pointer; }
+  .cleanup-btn.has-clean {
+    background: var(--clean-bg); border-color: var(--clean-bg);
+    color: #ffffff; font-weight: 600;
+  }
   #modal-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow-y: auto; }
   .update-btn.has-upd, .update-all-btn.has-upd {
     background: var(--accent); border-color: var(--accent);
@@ -82,7 +90,8 @@
   .power-btn { margin-left: 6px; padding: 7px 10px; }
   .power-btn.start { color: var(--ok); border-color: var(--ok); }
   .count { color: var(--muted); font-size: 13px; }
-  .reclaim { color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
+  /* The buttons stay together when the header wraps. */
+  .header-actions { display: inline-flex; align-items: center; gap: 10px; white-space: nowrap; }
   .cl-size { color: var(--muted); white-space: nowrap; }
   .img-line { display: block; }
   .img-line.upd { color: var(--accent); font-weight: 600; }
@@ -221,9 +230,8 @@
        it, with the buttons kept to the right. */
     .instance-header h2 { flex: 1 0 calc(100% - 30px); }
     .instance-header button:first-of-type { margin-left: auto; }
-    /* The size goes with the button it is about. */
-    .instance-header .reclaim { margin-left: auto; }
-    .instance-header .reclaim + button { margin-left: 0; }
+    .instance-header .header-actions { margin-left: auto; gap: 8px; }
+    .instance-header .header-actions button { margin-left: 0; }
     .result-msg { max-width: 140px; white-space: normal; }
   }
 </style>
@@ -444,16 +452,21 @@
   // Below this, a clean-up is not worth the bother, and it says so.
   const WORTH_CLEARING = 50 * 1024 * 1024;
 
-  function reclaimHtml(iid) {
+  const worthCleaning = (iid) => {
     const r = reclaim.get(iid);
-    if (!r || r.error || typeof r.leftovers !== "number") return "";
+    return !!r && !r.error && typeof r.leftovers === "number" && r.leftovers >= WORTH_CLEARING;
+  };
+
+  // A pill beside the others when there is something to clean up, as there is
+  // one when there are updates; none when there is not.
+  function reclaimHtml(iid) {
+    if (!worthCleaning(iid)) return "";
+    const r = reclaim.get(iid);
     const problems = (r.errors || []).length ? `\n\nNot measured: ${r.errors.join("; ")}` : "";
     const title = `${plural(r.leftoverImages, "leftover image")} on ${plural(r.hosts, "host")}, ` +
       "the old versions updates leave behind. An estimate: an old version often shares layers " +
       "with the new one, so a little less may be freed." + problems;
-    // Short, to sit beside the button on a phone: the title says the rest.
-    const text = r.leftovers >= WORTH_CLEARING ? `≈ ${fmtBytes(r.leftovers)}` : "nothing";
-    return `<span class="reclaim" title="${esc("What Clean up would free: " + title)}">${text}</span>`;
+    return `<span class="badge clean reclaim" title="${esc(title)}">♻\uFE0E ≈ ${fmtBytes(r.leftovers)} to clear</span>`;
   }
 
   function fmtBytes(bytes) {
@@ -830,6 +843,12 @@
       const ctrCount = (inst.containers || []).length;
       const cleaning = ops.has(`${iid}:prune`);
       const updatingAll = ops.has(`${iid}:all`);
+      const canClean = inst.reachable && canAct && about.canPrune !== false;
+      // Clean up and Update all go together, and wrap as one.
+      const actions = `
+        ${canClean ? `<button class="cleanup-btn${worthCleaning(iid) ? " has-clean" : ""}" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : worthCleaning(iid) ? "♻\uFE0E Clean up" : "Clean up"}</button>` : ""}
+        ${inst.reachable && canAct && all.length ?
+        `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-all" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|all"${updatingAll ? " disabled" : ""}>${updatingAll ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}`.trim();
       section.innerHTML = `
         <div class="instance-header" role="button" tabindex="0" data-fk="${esc(String(iid))}|header" aria-expanded="${open}" aria-label="${esc(inst.instance.name)}: ${open ? "collapse" : "expand"}">
           <span class="caret" aria-hidden="true">▼</span>
@@ -839,11 +858,9 @@
           ${downCount ? `<span class="badge err">● ${downCount} down</span>` : ""}
           ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
           ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
+          ${canClean ? reclaimHtml(iid) : ""}
           ${badge}
-          ${inst.reachable && canAct && about.canPrune !== false ? reclaimHtml(iid) : ""}
-          ${inst.reachable && canAct && about.canPrune !== false ? `<button class="cleanup-btn" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : "Clean up"}</button>` : ""}
-          ${inst.reachable && canAct && all.length ?
-            `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-all" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|all"${updatingAll ? " disabled" : ""}>${updatingAll ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
+          ${actions ? `<span class="header-actions">${actions}</span>` : ""}
         </div>${staleNote}${versionNote}${envNote}${body}`;
 
       makeToggle(section, iid);
@@ -1489,7 +1506,7 @@
     const reclaimNote = e.target.closest(".reclaim");
     if (reclaimNote) {
       e.stopPropagation();
-      await notice("What Clean up would free", reclaimNote.title.replace(/^What Clean up would free: /, ""));
+      await notice("What Clean up would free", reclaimNote.title);
       return;
     }
     const driftBadge = e.target.closest(".badge.drift");

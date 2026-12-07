@@ -432,9 +432,12 @@ and so deletes the network of a container that is merely stopped, or that crashe
 seconds ago — after which that container can never start again. Restruo keeps any network
 a container still points at, running or not.
 
-Beside the button is roughly how much the default clean-up would free across every host
-of that instance, or "nothing" when there is too little to bother with; tap it for how
-many leftover images that is. It is measured in the background when the page opens, on
+When there is something worth removing, the instance's header says roughly how much the
+default clean-up would free across every host of that instance ("≈ 1.5 GB to clear") in
+a pill beside the others, and the button takes the same colour, as an update turns
+*Update all* blue. Tap the pill for how many leftover images that is. With less than
+50 MB to clear there is no pill and the button stays plain.
+It is measured in the background when the page opens, on
 **Refresh**, and after an update or a clean-up, from the image lists alone, so it never
 holds the page up. Opening Clean up adds what the option for every other image would
 free. Both are estimates: an old version shares layers with the new one, and Arcane does
