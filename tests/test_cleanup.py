@@ -606,3 +606,56 @@ def test_what_a_section_says_for_cleanup_never_reaches_the_page(both):
         assert not [k for k in part if k.startswith("_")], part.keys()
         for row in part["stacks"] + part["containers"]:
             assert not [k for k in row if k.startswith("_")]
+
+
+# --- measuring what Clean up would free ---------------------------------------------
+
+async def measure(host: DockerHost, *, thorough: bool):
+    client = host.client()
+    claims = claims_for_instance([await instance_view(1, "Proxmox", client)], 1) if thorough else None
+    summary = await Actions(Operations(), None, helper_image="x").measure(
+        client, thorough=thorough, claims=claims)
+    await client.aclose()
+    return summary
+
+
+async def test_the_measure_counts_what_clean_up_would_take_and_removes_nothing():
+    host = host_with_a_stopped_stack()
+    # What an update left behind, one of them still under a stopped container.
+    host.add_image(size=300, SharedSize=100)
+    kept = host.add_image(size=700)
+    host.add_container("old-job", {**kept, "RepoTags": ["job:0"]}, state="exited")
+
+    quick = await measure(host, thorough=False)
+    assert (quick["leftoverImages"], quick["leftovers"]) == (1, 200), "less the shared layers"
+    assert quick["unused"] is None and quick["hosts"] == 1 and quick["errors"] == []
+
+    full = await measure(host, thorough=True)
+    # oldapp and alpine: the stopped stack's images are kept, as Clean up keeps them.
+    assert (full["unusedImages"], full["unused"]) == (2, 450)
+    assert host.deleted() == [] and [r for r in host.requests if r.method != "GET"] == []
+
+    summary = await clean(host, volumes=False)
+    assert summary["images"] == full["unusedImages"], "the measure and the clean-up agree"
+
+
+async def test_a_host_whose_stacks_cannot_say_what_they_use_is_left_out_of_the_thorough_figure():
+    host = host_with_a_stopped_stack()
+    host.add_stack(9, "mystery", "services: {app: {image: '${IMAGE}'}}", stopped=True)
+    full = await measure(host, thorough=True)
+    assert full["unused"] is None and full["unsure"] == ["apps (agent)"]
+
+
+def test_reclaimable_through_the_api(both):
+    client, pid, aid, portainer, arcane = both
+    answer = client.get(f"/api/instances/{aid}/reclaimable?thorough=true", auth=BASIC)
+    assert answer.status_code == 200, answer.text
+    done = answer.json()
+    assert (done["unusedImages"], done["unused"]) == (2, 1400), "oldapp and gone"
+    assert not [a for a in arcane.actions if a[2] in ("delete", "prune")], "nothing was touched"
+
+    # While another manager cannot be read, the thorough figure is not guessed.
+    portainer.failing["list_stacks"] = RuntimeError("connection refused")
+    done = client.get(f"/api/instances/{aid}/reclaimable?thorough=true", auth=BASIC).json()
+    assert done["unused"] is None and "Proxmox could not be read in full" in done["unsureReason"]
+    assert done["leftovers"] == 0 and done["hosts"] == 1

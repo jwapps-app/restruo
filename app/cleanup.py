@@ -35,6 +35,7 @@ unused networks are a different matter and are handled as before.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass, field
@@ -196,6 +197,30 @@ def volumes_no_container_uses(volumes: list[dict], containers: list[dict]) -> li
         # Docker's own prune leaves another driver's volumes alone, and so does this.
         and (volume.get("Driver") or "local") == "local"
     ]
+
+
+def leftover_images(images: list[dict], containers: list[dict]) -> list[dict]:
+    """Untagged images no container, running or stopped, was created from:
+    what an update leaves behind, and what Docker's prune of dangling images
+    takes."""
+    used = {c.get("ImageID") for c in containers if c.get("ImageID")}
+    return [
+        image for image in images
+        if image.get("Id") and image["Id"] not in used and not image.get("InUse")
+        and not image_names(image)
+    ]
+
+
+def image_bytes(image: dict) -> int:
+    """What removing an image would free, as near as a listing can say:
+    its size less the layers it shares with other images, where the engine
+    says what those are. Where it does not, the whole size, which is more
+    than will be freed when an old version shares layers with the new one."""
+    size = int(image.get("Size") or 0)
+    shared = image.get("SharedSize")
+    if isinstance(shared, int) and shared > 0:
+        size -= shared
+    return max(0, size)
 
 
 # Docker's mark on a volume it made up a name for, since version 23. Before
@@ -362,3 +387,73 @@ async def prune_endpoints(
             summary["kept"].extend(done["kept"])
     summary["ok"] = not summary["errors"]
     return summary
+
+
+# --- measuring ---------------------------------------------------------------------
+#
+# What Clean up would free, worked out the way it chooses and without
+# removing anything: only lists are read. Docker's own disk-usage call is not
+# used, as it walks every volume on the host and can take a long while.
+
+# How many hosts are asked at once, and how long one gets to answer.
+MEASURE_AT_ONCE = 8
+MEASURE_TIMEOUT_SECONDS = 30.0
+
+
+async def _measure_one(client, endpoint_id, where: str, claims: Claims | None,
+                       thorough: bool) -> dict:
+    out = {"leftovers": 0, "leftoverImages": 0, "unused": 0, "unusedImages": 0,
+           "errors": [], "unsure": []}
+    try:
+        images, containers = await asyncio.gather(
+            client.list_images(endpoint_id), client.list_containers(endpoint_id))
+    except Exception as exc:
+        out["errors"].append(f"{where}: {describe(exc)}")
+        return out
+    leftovers = leftover_images(images, containers)
+    out["leftoverImages"] = len(leftovers)
+    out["leftovers"] = sum(image_bytes(i) for i in leftovers)
+    if thorough:
+        if claims is None or claims.unknown:
+            out["unsure"].append(where)
+        else:
+            unused = [i for i in images_no_container_uses(images, containers)
+                      if not claims.has_image(i)]
+            out["unusedImages"] = len(unused)
+            out["unused"] = sum(image_bytes(i) for i in unused)
+    return out
+
+
+async def measure_endpoints(client, endpoints: list[dict], *, thorough: bool = False,
+                            claims: dict[str, Claims] | None = None) -> dict:
+    """What a clean-up of these environments would free. `leftovers` is
+    what the default one takes; `unused`, asked for with `thorough`, is what
+    the option for every other image adds, and is None where that could not
+    be worked out for any host (`unsure` names the hosts it could not be for).
+    Bytes are an estimate (image_bytes)."""
+    gate = asyncio.Semaphore(MEASURE_AT_ONCE)
+
+    async def one(endpoint):
+        where = str(endpoint.get("Name") or f"environment {endpoint['Id']}")
+        async with gate:
+            try:
+                return await asyncio.wait_for(
+                    _measure_one(client, endpoint["Id"], where,
+                                 (claims or {}).get(str(endpoint["Id"])), thorough),
+                    MEASURE_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError:
+                return {"errors": [f"{where}: no answer within {MEASURE_TIMEOUT_SECONDS:g} s"]}
+
+    parts = await asyncio.gather(*(one(e) for e in endpoints))
+    total = {"leftovers": 0, "leftoverImages": 0, "unused": 0, "unusedImages": 0,
+             "hosts": 0, "errors": [], "unsure": []}
+    for part in parts:
+        if not part.get("errors"):
+            total["hosts"] += 1
+        for key in ("leftovers", "leftoverImages", "unused", "unusedImages"):
+            total[key] += part.get(key, 0)
+        total["errors"].extend(part.get("errors", []))
+        total["unsure"].extend(part.get("unsure", []))
+    if not thorough or (total["unsure"] and len(total["unsure"]) >= total["hosts"]):
+        total["unused"] = total["unusedImages"] = None
+    return total

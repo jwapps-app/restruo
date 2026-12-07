@@ -25,7 +25,7 @@ from .backends import backend_for, client_for, kind_of
 from .cleanup import claims_for_instance
 from .config import AppConfig, load_config
 from .consolidate import consolidate
-from .errors import Refused, describe
+from .errors import Refused, UpstreamFailed, describe
 from .expected import MAX_NAME_LENGTH, ExpectedStopped
 from .gather import Gatherer
 from .handsoff import HandsOff
@@ -699,6 +699,30 @@ async def prune_instance(request: Request, iid: int, body: PruneRequest):
         client, iid, images=body.images or body.allImages, all_images=body.allImages,
         networks=body.networks, volumes=body.volumes, claims=claims,
     )
+
+
+@app.get("/api/instances/{iid}/reclaimable", dependencies=[Depends(require_auth)])
+async def reclaimable(request: Request, iid: int, thorough: bool = False):
+    """What Clean up would free on every environment of one instance,
+    without removing anything. `leftovers` is what the default clean-up
+    takes; with `thorough`, `unused` is what the option for every other image
+    adds. Sizes are an estimate (cleanup.image_bytes)."""
+    client = _get_client(request, iid)
+    claims = None
+    unsure_reason = ""
+    if thorough:
+        sections = await request.app.state.gatherer.sections(
+            [(i, backend_for(c)) for i, c in _manager(request).items()]
+        )
+        try:
+            claims = claims_for_instance(sections, iid, request.app.state.managed)
+        except UpstreamFailed as exc:
+            unsure_reason = exc.detail
+    result = await _actions(request, client).measure(
+        client, thorough=thorough and not unsure_reason, claims=claims)
+    if unsure_reason:
+        result["unsureReason"] = unsure_reason
+    return result
 
 
 # --- updates & UI -------------------------------------------------------------

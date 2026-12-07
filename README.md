@@ -432,6 +432,15 @@ and so deletes the network of a container that is merely stopped, or that crashe
 seconds ago — after which that container can never start again. Restruo keeps any network
 a container still points at, running or not.
 
+Beside the button is roughly how much the default clean-up would free across every host
+of that instance, or "nothing" when there is too little to bother with; tap it for how
+many leftover images that is. It is measured in the background when the page opens, on
+**Refresh**, and after an update or a clean-up, from the image lists alone, so it never
+holds the page up. Opening Clean up adds what the option for every other image would
+free. Both are estimates: an old version shares layers with the new one, and Arcane does
+not say how much, so a little less may be freed than shown. The result of the clean-up
+says what actually was.
+
 Two more options are off by default:
 
 - **Every other image nothing needs** — the images of stacks you have removed, and
@@ -516,6 +525,7 @@ API docs routes.
 | POST | `/api/instances/{iid}/stacks/{sid}/start`, `/stop` | Start or stop a stack |
 | POST | `/api/instances/{iid}/containers/{cid}/update?endpointId=` | Repull + recreate one container. `endpointId` is required: ids are unique per host, and cloned hosts share them |
 | POST | `/api/instances/{iid}/containers/{cid}/start`, `/stop` — `?endpointId=` | Start or stop a container |
+| GET | `/api/instances/{iid}/reclaimable` | What Clean up would free, removing nothing: `{leftovers, leftoverImages, hosts, errors}` in bytes; with `?thorough=true` also `unused`/`unusedImages` for every other image, `null` with `unsureReason` when that cannot be worked out just now |
 | POST | `/api/instances/{iid}/prune` | Remove unused images, networks and unnamed volumes. The answer's `kept` says what was left on purpose |
 | GET | `/api/jobs/{id}` | Progress of a redeploy that outlived its request (see below) |
 | GET | `/api/updates` | Cached update-check results |

@@ -82,6 +82,8 @@
   .power-btn { margin-left: 6px; padding: 7px 10px; }
   .power-btn.start { color: var(--ok); border-color: var(--ok); }
   .count { color: var(--muted); font-size: 13px; }
+  .reclaim { color: var(--muted); font-size: 13px; white-space: nowrap; cursor: pointer; }
+  .cl-size { color: var(--muted); white-space: nowrap; }
   .img-line { display: block; }
   .img-line.upd { color: var(--accent); font-weight: 600; }
   .img-line.unk { cursor: help; }
@@ -219,6 +221,9 @@
        it, with the buttons kept to the right. */
     .instance-header h2 { flex: 1 0 calc(100% - 30px); }
     .instance-header button:first-of-type { margin-left: auto; }
+    /* The size goes with the button it is about. */
+    .instance-header .reclaim { margin-left: auto; }
+    .instance-header .reclaim + button { margin-left: 0; }
     .result-msg { max-width: 140px; white-space: normal; }
   }
 </style>
@@ -405,6 +410,50 @@
     if (mins < 1) return "just now";
     if (mins < 60) return `${mins}m ago`;
     return `${Math.round(mins / 60)}h ago`;
+  }
+
+  // What Clean up would free on each instance, by id: GET .../reclaimable.
+  // Asked for in the background, never holding the page up: when the page
+  // opens, on Refresh, and after an update or a clean-up.
+  const reclaim = new Map();
+  let measureWanted = true;
+  const measureTimers = new Map();
+
+  async function measure(iid) {
+    try {
+      reclaim.set(iid, await api(`/api/instances/${iid}/reclaimable`));
+    } catch (err) {
+      reclaim.set(iid, { error: err.message });
+    }
+    render();
+  }
+
+  // Several updates finishing together ask once.
+  function measureSoon(iid, ms = 3000) {
+    if (iid == null) return;
+    clearTimeout(measureTimers.get(iid));
+    measureTimers.set(iid, setTimeout(() => { measureTimers.delete(iid); measure(iid); }, ms));
+  }
+
+  function measureAll() {
+    for (const inst of data)
+      if (inst.reachable && inst.instance.canAct !== false && inst.instance.canPrune !== false)
+        measure(inst.instance.id);
+  }
+
+  // Below this, a clean-up is not worth the bother, and it says so.
+  const WORTH_CLEARING = 50 * 1024 * 1024;
+
+  function reclaimHtml(iid) {
+    const r = reclaim.get(iid);
+    if (!r || r.error || typeof r.leftovers !== "number") return "";
+    const problems = (r.errors || []).length ? `\n\nNot measured: ${r.errors.join("; ")}` : "";
+    const title = `${plural(r.leftoverImages, "leftover image")} on ${plural(r.hosts, "host")}, ` +
+      "the old versions updates leave behind. An estimate: an old version often shares layers " +
+      "with the new one, so a little less may be freed." + problems;
+    // Short, to sit beside the button on a phone: the title says the rest.
+    const text = r.leftovers >= WORTH_CLEARING ? `≈ ${fmtBytes(r.leftovers)}` : "nothing";
+    return `<span class="reclaim" title="${esc("What Clean up would free: " + title)}">${text}</span>`;
   }
 
   function fmtBytes(bytes) {
@@ -716,7 +765,7 @@
     const header = $(".instance-header", section);
     const toggle = (ev) => {
       // A button, or a badge that opens its own details, is not a click on the header.
-      if (ev.target.closest("button, .badge.unk, .badge.drift")) return;
+      if (ev.target.closest("button, .badge.unk, .badge.drift, .reclaim")) return;
       expanded.has(key) ? expanded.delete(key) : expanded.add(key);
       section.classList.toggle("collapsed");
       header.setAttribute("aria-expanded", String(!section.classList.contains("collapsed")));
@@ -791,6 +840,7 @@
           ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
           ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
           ${badge}
+          ${inst.reachable && canAct && about.canPrune !== false ? reclaimHtml(iid) : ""}
           ${inst.reachable && canAct && about.canPrune !== false ? `<button class="cleanup-btn" data-act="cleanup" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|cleanup" title="Remove unused images, networks, and optionally volumes"${cleaning ? " disabled" : ""}>${cleaning ? SPINNER + "Cleaning…" : "Clean up"}</button>` : ""}
           ${inst.reachable && canAct && all.length ?
             `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-all" data-iid="${esc(String(iid))}" data-fk="${esc(String(iid))}|all"${updatingAll ? " disabled" : ""}>${updatingAll ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
@@ -1044,6 +1094,7 @@
           (down ? ` — ${plural(down, "instance")} unreachable` : "") +
           ` · updated ${new Date().toLocaleTimeString()}`;
       render();
+      if (measureWanted) { measureWanted = false; measureAll(); }
     } catch (err) {
       if (err.status !== 401) $("#status-stacks").textContent = "Failed to load: " + err.message;
     } finally {
@@ -1132,6 +1183,7 @@
       if (!result.ok) return finish(false, result.message || "Failed");
       // The server has already cleared this row's badge in its cached check.
       await loadUpdates();
+      measureSoon(entry.iid);
       return finish(true, `${((result.durationMs || 0) / 1000).toFixed(1)}s · ${result.message || "done"}`);
     } catch (err) {
       if (err instanceof TypeError) {
@@ -1202,15 +1254,28 @@
     // a stack that is stopped keeps its images and volumes, and only one
     // that has been removed gives its images up. A volume somebody named is
     // never removed at all; the result says which were left.
+    // The sizes fill in while the question is open: the thorough figure has
+    // to ask every manager what its stacks use, as the clean-up itself does.
+    const known = reclaim.get(iid);
+    const leftSize = known && typeof known.leftovers === "number" ? `(≈ ${fmtBytes(known.leftovers)})` : "";
+    const sizing = api(`/api/instances/${iid}/reclaimable?thorough=true`).then((r) => {
+      reclaim.set(iid, r);
+      const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+      set("cl-size-images", `(≈ ${fmtBytes(r.leftovers)})`);
+      set("cl-size-all", r.unused == null ? "(size unknown just now)" : `(≈ ${fmtBytes(r.unused)} more)`);
+    }).catch(() => {
+      const el = document.getElementById("cl-size-all");
+      if (el) el.textContent = "(size unknown just now)";
+    });
     const answer = await confirmModal(`Clean up “${name}”?`,
       "Removes Docker leftovers. Nothing a container uses is touched, running or stopped, a stack that is only stopped keeps its images and volumes, and no volume that has a name is ever removed.",
       { okText: "Clean up", extraHtml: `
       <label class="chk"><input type="checkbox" id="cl-images" checked>
-        <span>Leftover images — the old versions left behind by updates</span></label>
+        <span>Leftover images — the old versions left behind by updates <span class="cl-size" id="cl-size-images">${leftSize}</span></span></label>
       <label class="chk"><input type="checkbox" id="cl-networks" checked>
         <span>Networks that no container uses — a stopped container's network is kept</span></label>
       <label class="chk"><input type="checkbox" id="cl-all-images">
-        <span>Also every other image nothing needs — those of stacks you have removed, and any pulled and never used</span></label>
+        <span>Also every other image nothing needs — those of stacks you have removed, and any pulled and never used <span class="cl-size" id="cl-size-all">(measuring…)</span></span></label>
       <label class="chk"><input type="checkbox" id="cl-volumes">
         <span>Unnamed volumes nothing uses — the anonymous ones Docker makes for a container and leaves behind when it is removed. <span class="danger">Permanently deletes the data</span> in them. A volume with a name is never removed</span></label>` });
     const opts = answer.confirmed && {
@@ -1243,6 +1308,7 @@
     // else's dialog looks like a hang.
     ops.delete(`${iid}:prune`);
     render();
+    sizing.finally(() => measure(iid));
     await notice(title, summary);
   }
 
@@ -1420,6 +1486,12 @@
   }
 
   document.addEventListener("click", async (e) => {
+    const reclaimNote = e.target.closest(".reclaim");
+    if (reclaimNote) {
+      e.stopPropagation();
+      await notice("What Clean up would free", reclaimNote.title.replace(/^What Clean up would free: /, ""));
+      return;
+    }
     const driftBadge = e.target.closest(".badge.drift");
     if (driftBadge) {
       e.stopPropagation();  // don't collapse the group we're inspecting
@@ -1654,7 +1726,7 @@
     showLogin(true);
   });
 
-  $("#refresh").addEventListener("click", () => { refresh(); backgroundCheck(); });
+  $("#refresh").addEventListener("click", () => { measureWanted = true; refresh(); backgroundCheck(); });
   $("#search").addEventListener("input", render);
 
   function showView() {

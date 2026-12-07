@@ -15,7 +15,7 @@ import asyncio
 from dataclasses import dataclass, field
 
 from . import health, helper_runner, outcome, ownership
-from .cleanup import prune_endpoints
+from .cleanup import measure_endpoints, prune_endpoints
 from .errors import NotFound, PortainerError, Refused, UpstreamFailed, describe
 from .operations import (
     Job,
@@ -377,6 +377,14 @@ class Actions:
         except Exception as exc:
             return timed.fail(describe(exc))
         return timed.ok("Started." if running else "Stopped.")
+
+    async def measure(self, client: PortainerClient, *, thorough: bool, claims=None) -> dict:
+        """What a clean-up of every environment would free (cleanup.py)."""
+        try:
+            endpoints = await client.list_endpoints()
+        except Exception as exc:
+            raise UpstreamFailed(f"Could not list environments: {describe(exc)}")
+        return await measure_endpoints(client, endpoints, thorough=thorough, claims=claims)
 
     async def prune(
         self, client: PortainerClient, iid: int, *,

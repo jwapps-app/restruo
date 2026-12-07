@@ -395,7 +395,8 @@ class ArcaneClient:
             {"Id": i["id"],
              "RepoTags": [t for t in (i.get("repoTags") or []) if isinstance(t, str)],
              "RepoDigests": [d for d in (i.get("repoDigests") or []) if isinstance(d, str)],
-             "InUse": bool(i.get("inUse"))}
+             "InUse": bool(i.get("inUse")),
+             "Size": i.get("size") if isinstance(i.get("size"), int) else 0}
             for i in await self._paged(f"/agents/{environment_id}/images")
             if isinstance(i.get("id"), str) and _IMAGE_ID_RE.fullmatch(i["id"])
         ]

@@ -33,7 +33,7 @@ from .arcane import (
     is_arcane_image,
 )
 from .errors import NotFound, Refused, UpstreamFailed, describe
-from .cleanup import prune_endpoints
+from .cleanup import measure_endpoints, prune_endpoints
 from .operations import Job, Operations, Timed, container_key, prune_key, stack_key
 from .outcome import fingerprint
 from .portainer import container_name, is_restruo_image
@@ -308,6 +308,20 @@ class ArcaneActions:
         except Exception as exc:
             return timed.fail(describe(exc))
         return timed.ok("Started." if running else "Stopped.")
+
+    async def measure(self, client: ArcaneClient, *, thorough: bool, claims=None) -> dict:
+        """What a clean-up of every connected host would free (cleanup.py).
+        A host whose agent is not connected is not counted, and is named."""
+        try:
+            environments = await client.list_environments()
+        except Exception as exc:
+            raise UpstreamFailed(f"Could not list environments: {describe(exc)}")
+        reachable = [{"Id": e["id"], "Name": e["name"]} for e in environments
+                     if e["enabled"] and e["connected"] is not False]
+        summary = await measure_endpoints(client, reachable, thorough=thorough, claims=claims)
+        summary["errors"].extend(f"{e['name']}: its agent is not connected"
+                                 for e in environments if e["enabled"] and e["connected"] is False)
+        return summary
 
     async def prune(
         self, client: ArcaneClient, iid: int, *,

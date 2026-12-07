@@ -560,7 +560,11 @@ class PortainerClient:
         return True
 
     async def list_images(self, endpoint_id: int) -> list[dict]:
-        response = await self._request("GET", f"/api/endpoints/{endpoint_id}/docker/images/json")
+        # shared-size: what each image shares with others, so what removing
+        # one frees can be told (cleanup.image_bytes). An engine too old to
+        # know it leaves the field out.
+        response = await self._request("GET", f"/api/endpoints/{endpoint_id}/docker/images/json",
+                                       params={"shared-size": "1"})
         self._check(response)
         body = response.json()
         return [i for i in body if isinstance(i, dict)] if isinstance(body, list) else []
