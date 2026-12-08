@@ -189,3 +189,67 @@ async def test_nothing_the_direct_check_used_leaves_the_check():
     result = await check(proxdash(), pushed())
     assert not [key for row in (*result["stacks"], *result["containers"])
                 for key in row if key.startswith("_")]
+
+
+# --- a version tag Arcane has nothing to say about ---------------------------------
+
+FORGEJO = "codeberg.org/forgejo/forgejo:15"
+ARCANE_FAILED = {"hasUpdate": False, "currentDigest": OLD, "latestDigest": "",
+                 "error": "distribution inspect of codeberg.org/forgejo/forgejo:15 failed: "
+                          "received unexpected HTTP status: 503 Service Unavailable"}
+
+
+def forge(update: dict | None) -> FakeArcaneServer:
+    """docker-dev: a container on a version tag, which Restruo leaves to
+    Arcane, and what Arcane last made of it."""
+    server = FakeArcaneServer()
+    server.add_environment("env-dev", "docker-dev", hostname="docker-dev", connected=True)
+    server.docker_info["env-dev"] = {"OSType": "linux", "Architecture": "x86_64"}
+    server.add_image("env-dev", FORGEJO, id=OLD, repoDigests=[f"codeberg.org/forgejo/forgejo@{OLD}"])
+    server.add_container("env-dev", "forgejo", FORGEJO, imageId=OLD, update=update)
+    return server
+
+
+def forgejo_registry(at: str = OLD) -> FakeRegistry:
+    registry = FakeRegistry()
+    registry.keep(OLD, index(AMD64))
+    registry.publish("forgejo/forgejo", "15", at, index(AMD64 if at == OLD else AMD64_NEWER))
+    return registry
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arcane", [ARCANE_FAILED, None], ids=["its look failed", "it never looked"])
+async def test_a_version_tag_arcane_could_not_check_is_asked_of_the_registry(arcane):
+    """Arcane's look at forgejo met a 503 and the row read "unchecked" until
+    its next good one, while the registry was answering all along."""
+    result = await check(forge(arcane), forgejo_registry())
+    row = result["containers"][0]
+    assert row["status"] == status.UP_TO_DATE
+    assert "Arcane" not in row.get("detail", "")
+
+
+@pytest.mark.asyncio
+async def test_and_a_new_build_under_that_tag_shows_as_one():
+    result = await check(forge(ARCANE_FAILED), forgejo_registry(at=NEW))
+    row = result["containers"][0]
+    assert row["status"] == status.UPDATE_AVAILABLE and row["rebuild"] is True
+    assert "found by Arcane" not in row["detail"]
+
+
+@pytest.mark.asyncio
+async def test_when_the_registry_will_not_answer_either_arcanes_reason_is_shown():
+    def down(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+    result = await check(forge(ARCANE_FAILED), httpx.MockTransport(down))
+    row = result["containers"][0]
+    assert row["status"] == status.UNKNOWN
+    assert row["detail"].startswith("Arcane could not check it: ")
+
+
+@pytest.mark.asyncio
+async def test_a_version_tag_arcane_did_check_is_still_arcanes_to_answer():
+    fine = {"hasUpdate": False, "currentDigest": OLD, "latestDigest": OLD, "error": ""}
+    registry = forgejo_registry(at=NEW)
+    result = await check(forge(fine), registry)
+    assert result["containers"][0]["status"] == status.UP_TO_DATE
+    assert registry.asked == [], "the tag is not watched, and Arcane had an answer"

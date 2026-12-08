@@ -225,7 +225,10 @@ registry what the tag holds now. So **Refresh** shows an image pushed a minute a
 only once Arcane has next looked. Arcane's own finding is used where the registry gives
 no answer: a private registry Arcane has a login for and Restruo has not, one that is
 down or rate-limiting, a version tag that is not being watched, or an image Arcane cannot
-show. Those rows say "found by Arcane". **Clean up** works on an Arcane instance as it does on a
+show. Those rows say "found by Arcane". Where Arcane has no finding for a version tag
+either, because its own look failed or it has not looked yet, Restruo asks the registry
+about that tag after all, so the row is not left "unchecked" until Arcane's next look.
+**Clean up** works on an Arcane instance as it does on a
 Portainer one, with the same choices and the same care: a stopped container's network is
 kept. [What it asks of Arcane](docs/arcane-api.md) is written down, with the API
 description it was built from.

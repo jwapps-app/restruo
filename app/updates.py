@@ -144,7 +144,13 @@ class UpdateChecker:
         Arcane does, one that is down or rate-limiting, a version tag that is
         not being watched, an image that cannot be inspected. An update it
         reports is then given the second look it always had (see
-        arcane.second_look), and kept only where this host's image changed."""
+        arcane.second_look), and kept only where this host's image changed.
+
+        A version tag is left to Arcane because Arcane watches those anyway.
+        Where it has nothing to say about one (its own look failed, or it has
+        not looked), the registry is asked about that tag after all: a row
+        reading "unchecked" until Arcane's next good look, hours away, helps
+        nobody when the answer is one request off."""
         platforms: dict = {}
         semaphore = asyncio.Semaphore(6)
 
@@ -174,9 +180,11 @@ class UpdateChecker:
         async def judge(verdict: dict, containers: list[dict], hint: dict | None,
                         environment_id) -> None:
             if containers:
+                arcane_is_silent = verdict["status"] == STATUS_UNKNOWN
                 async with semaphore:
                     mine = await self._check_image(
-                        client, environment_id, verdict["image"], containers, ref_of)
+                        client, environment_id, verdict["image"], containers, ref_of,
+                        version_tags=True if arcane_is_silent else None)
                 if self._registry_answered(mine):
                     for key in ("detail", "rebuild"):
                         verdict.pop(key, None)
@@ -298,8 +306,10 @@ class UpdateChecker:
 
     async def _check_image(
         self, client: PortainerClient, endpoint_id: int, raw: str, containers: list[dict],
-        ref_of,
+        ref_of, *, version_tags: bool | None = None,
     ) -> dict:
+        """`version_tags` says whether a version tag is checked this once;
+        left out, the setting decides."""
         ref = parse_image_ref(raw)
         if ref is None:
             return {"image": raw, "status": STATUS_UNKNOWN,
@@ -313,7 +323,8 @@ class UpdateChecker:
         # fixes — so it is checked when asked. Either way the test is the
         # same: does the registry's digest for this tag match what is running.
         version_tag = ref.tag not in self.floating_tags
-        if version_tag and not self.check_version_tags:
+        watched = self.check_version_tags if version_tags is None else version_tags
+        if version_tag and not watched:
             return {"image": raw, "status": STATUS_PINNED,
                     "detail": "Version tag — not checked. It can still be republished under "
                               "the same name; set RESTRUO_CHECK_VERSION_TAGS=true to watch for that"}
