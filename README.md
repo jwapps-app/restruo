@@ -374,6 +374,11 @@ whatever runs on two or more hosts under the same name: every copy of a `monitor
 stack, every `arcane-agent`, each as one group with a row per host. Everything that runs
 on a single host is listed after the groups, under *On one host only*.
 
+In either view, tap the blue count of updates on a header ("⬆ 3 updates") to see only
+the rows that have one, instead of scrolling a long list for them. The count turns solid
+while the list is narrowed; tap it again, or **Show everything**, for the whole list. A
+row stays in view while it is being updated, so its result can be read.
+
 A group's header counts what is down, what has an update and what could not be checked
 across all its hosts. When some copies run the same image on another tag (an agent on
 `:lts` where the rest follow `:latest`) it says how many, and pointing at that says which

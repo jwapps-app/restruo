@@ -75,6 +75,14 @@
   .badge.err { color: var(--err); }
   .badge.upd { color: var(--accent); font-weight: 600; }
   .badge.unk { color: var(--warn); cursor: pointer; }
+  /* The count of updates narrows its list to them, and says so while it does. */
+  .badge.only-toggle { cursor: pointer; white-space: nowrap; }
+  .badge.only-toggle.on { background: var(--accent); color: var(--accent-text); }
+  .only-note {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 16px;
+    border-top: 1px solid var(--border); color: var(--muted); font-size: 13px;
+  }
+  .only-note button { padding: 3px 10px; font-size: 13px; }
   /* Something worth cleaning up: said as an update is, in a colour of its own. */
   .badge.clean { color: var(--clean); font-weight: 600; cursor: pointer; }
   .cleanup-btn.has-clean {
@@ -220,6 +228,7 @@
     th.hide-sm, td.hide-sm { display: none; }
     main { padding: 12px 8px 60px; }
     th, td { padding: 8px 8px; }
+    .only-note { padding: 8px 8px; }
     td:first-child { overflow-wrap: anywhere; }
     td:last-child { white-space: nowrap; }
     .update-btn, .update-all-btn, .cleanup-btn { padding: 6px 10px; }
@@ -556,6 +565,23 @@
 
   const currentFilter = () => $("#search").value.trim().toLowerCase();
 
+  // Sections showing only what has an update: a tap on the count of them
+  // narrows a long list to those rows, and another brings the rest back.
+  const onlyUpdates = new Set();
+  // A row being updated, or still saying how that went, stays where it is.
+  const wantsUpdate = (e) => e.updates > 0 || ops.has(e.key);
+  // Nothing left to show ends it, so a list is never narrowed to nothing.
+  function narrowedTo(key, all) {
+    if (onlyUpdates.has(key) && !all.some(wantsUpdate)) onlyUpdates.delete(key);
+    return onlyUpdates.has(key);
+  }
+  function updatesBadge(key, count, narrow) {
+    if (!count) return "";
+    return `<span class="badge upd only-toggle${narrow ? " on" : ""}" role="button" tabindex="0" aria-pressed="${narrow}" data-fk="${esc(String(key))}|only" title="${narrow ? "Only what has an update is shown — show everything again" : "Show only what has an update"}">⬆ ${plural(count, "update")}${narrow ? " ✕" : ""}</span>`;
+  }
+  const onlyNote = (key, shown, of) =>
+    `<div class="only-note"><span>Only what has an update: ${shown} of ${of}.</span><button type="button" class="show-all" data-fk="${esc(String(key))}|showall">Show everything</button></div>`;
+
   function matches(entry, filter) {
     return !filter || entry.name.toLowerCase().includes(filter) ||
       (entry.row.environment || "").toLowerCase().includes(filter) ||
@@ -778,7 +804,7 @@
     const header = $(".instance-header", section);
     const toggle = (ev) => {
       // A button, or a badge that opens its own details, is not a click on the header.
-      if (ev.target.closest("button, .badge.unk, .badge.drift, .reclaim")) return;
+      if (ev.target.closest("button, .badge.unk, .badge.drift, .reclaim, .only-toggle")) return;
       expanded.has(key) ? expanded.delete(key) : expanded.add(key);
       section.classList.toggle("collapsed");
       header.setAttribute("aria-expanded", String(!section.classList.contains("collapsed")));
@@ -787,6 +813,22 @@
     header.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(ev); }
     });
+    // Narrowing opens the section: the rows asked for should be on screen.
+    const narrow = (ev) => {
+      ev.stopPropagation();
+      if (onlyUpdates.has(key)) onlyUpdates.delete(key);
+      else { onlyUpdates.add(key); expanded.add(key); }
+      render();
+    };
+    const count = $(".only-toggle", section);
+    if (count) {
+      count.addEventListener("click", narrow);
+      count.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); narrow(ev); }
+      });
+    }
+    const showAll = $(".show-all", section);
+    if (showAll) showAll.addEventListener("click", narrow);
   }
 
   function renderManagers(filter, root) {
@@ -796,7 +838,9 @@
       const multiEnv = (inst.environments || 1) > 1;
       const all = entriesOf(inst);
       // One combined A–Z list — stacks and containers interleaved.
-      const shown = all.filter((e) => matches(e, filter)).sort(byName);
+      const narrow = narrowedTo(iid, all);
+      const listed = all.filter((e) => matches(e, filter));
+      const shown = listed.filter((e) => !narrow || wantsUpdate(e)).sort(byName);
       if (filter && shown.length === 0 && inst.reachable) continue;
 
       const open = !!(filter || expanded.has(iid));
@@ -825,7 +869,7 @@
       } else if (shown.length === 0) {
         body = '<div class="stack-body unreachable-note" style="color:var(--muted)">No stacks or standalone containers.</div>';
       } else {
-        body = `<div class="stack-body"><table>
+        body = `<div class="stack-body">${narrow ? onlyNote(iid, shown.length, listed.length) : ""}<table>
           <thead><tr><th>Stack / container</th><th class="hide-sm">Type</th><th class="hide-sm">Images</th>
           <th class="hide-sm">Updated</th><th></th></tr></thead>
           <tbody>${shown.map((e) => rowHtml(e, multiEnv)).join("")}</tbody></table></div>`;
@@ -856,7 +900,7 @@
           ${kindTag}
           <span class="count">${plural(inst.stacks.length, "stack")}${ctrCount ? ` · ${plural(ctrCount, "container")}` : ""}</span>
           ${downCount ? `<span class="badge err">● ${downCount} down</span>` : ""}
-          ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
+          ${updatesBadge(iid, updCount, narrow)}
           ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
           ${canClean ? reclaimHtml(iid) : ""}
           ${badge}
@@ -961,6 +1005,9 @@
     const drift = hostFirst ? driftOf(all) : null;
     const updating = ops.has(opKey);
     const canUpdate = all.some((e) => e.canAct);
+    const narrow = narrowedTo(key, all);
+    const listed = members;
+    if (narrow) members = members.filter(wantsUpdate);
     const section = document.createElement("section");
     section.className = "instance" + (open ? "" : " collapsed");
     section.innerHTML = `
@@ -969,12 +1016,12 @@
         <h2>${esc(title)}</h2>
         <span class="count">${sub}</span>
         ${downCount ? `<span class="badge err">● ${downCount} down</span>` : ""}
-        ${updCount ? `<span class="badge upd">⬆ ${plural(updCount, "update")}</span>` : ""}
+        ${updatesBadge(key, updCount, narrow)}
         ${unchecked.length ? `<span class="badge unk" title="${esc(unknownReasons.slice(0, 40).join("\n"))}">? ${unchecked.length} unchecked</span>` : ""}
         ${drift ? `<span class="badge drift" title="${esc(drift.title)}">≠ ${drift.odd} on another tag</span>` : ""}
         ${canUpdate ? `<button class="update-all-btn${updCount ? " has-upd" : ""}" data-act="update-group" data-group="${esc(key)}" data-fk="${esc(key)}|all"${updating ? " disabled" : ""}>${updating ? SPINNER + "Updating…" : updCount ? "⬆ Update all" : "Update all"}</button>` : ""}
       </div>
-      <div class="stack-body"><table>
+      <div class="stack-body">${narrow ? onlyNote(key, members.length, listed.length) : ""}<table>
         <thead><tr><th>${hostFirst ? "Host" : "Stack / container"}</th><th class="hide-sm">Type</th><th class="hide-sm">Images</th>
         <th class="hide-sm">Updated</th><th></th></tr></thead>
         <tbody>${members.map((e) => rowHtml(e, true, hostFirst)).join("")}</tbody></table></div>`;
