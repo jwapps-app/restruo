@@ -566,18 +566,23 @@
   const currentFilter = () => $("#search").value.trim().toLowerCase();
 
   // Sections showing only what has an update: a tap on the count of them
-  // narrows a long list to those rows, and another brings the rest back.
-  const onlyUpdates = new Set();
+  // opens the section on those rows alone, and another puts it back as it
+  // was, closed if it was closed. Each is kept with whether it was open.
+  const onlyUpdates = new Map();
   // A row being updated, or still saying how that went, stays where it is.
   const wantsUpdate = (e) => e.updates > 0 || ops.has(e.key);
+  function endNarrowing(key) {
+    if (!onlyUpdates.get(key)) expanded.delete(key);
+    onlyUpdates.delete(key);
+  }
   // Nothing left to show ends it, so a list is never narrowed to nothing.
   function narrowedTo(key, all) {
-    if (onlyUpdates.has(key) && !all.some(wantsUpdate)) onlyUpdates.delete(key);
+    if (onlyUpdates.has(key) && !all.some(wantsUpdate)) endNarrowing(key);
     return onlyUpdates.has(key);
   }
   function updatesBadge(key, count, narrow) {
     if (!count) return "";
-    return `<span class="badge upd only-toggle${narrow ? " on" : ""}" role="button" tabindex="0" aria-pressed="${narrow}" data-fk="${esc(String(key))}|only" title="${narrow ? "Only what has an update is shown — show everything again" : "Show only what has an update"}">⬆ ${plural(count, "update")}${narrow ? " ✕" : ""}</span>`;
+    return `<span class="badge upd only-toggle${narrow ? " on" : ""}" role="button" tabindex="0" aria-pressed="${narrow}" data-fk="${esc(String(key))}|only" title="${narrow ? "Only what has an update is shown — put the list back as it was" : "Show only what has an update"}">⬆ ${plural(count, "update")}${narrow ? " ✕" : ""}</span>`;
   }
   const onlyNote = (key, shown, of) =>
     `<div class="only-note"><span>Only what has an update: ${shown} of ${of}.</span><button type="button" class="show-all" data-fk="${esc(String(key))}|showall">Show everything</button></div>`;
@@ -814,12 +819,15 @@
       if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(ev); }
     });
     // Narrowing opens the section: the rows asked for should be on screen.
+    // The same tap again goes back to where it started.
     const narrow = (ev) => {
       ev.stopPropagation();
-      if (onlyUpdates.has(key)) onlyUpdates.delete(key);
-      else { onlyUpdates.add(key); expanded.add(key); }
+      if (onlyUpdates.has(key)) endNarrowing(key);
+      else { onlyUpdates.set(key, expanded.has(key)); expanded.add(key); }
       render();
     };
+    // "Show everything" is the other way out: the whole list, left open.
+    const everything = (ev) => { ev.stopPropagation(); onlyUpdates.delete(key); render(); };
     const count = $(".only-toggle", section);
     if (count) {
       count.addEventListener("click", narrow);
@@ -828,7 +836,7 @@
       });
     }
     const showAll = $(".show-all", section);
-    if (showAll) showAll.addEventListener("click", narrow);
+    if (showAll) showAll.addEventListener("click", everything);
   }
 
   function renderManagers(filter, root) {
@@ -996,7 +1004,7 @@
 
   // `members` are the rows a filter leaves; `all` is the whole group, which
   // the header counts, as an instance's header does.
-  function groupSection({ key, title, sub, members, all, open, hostFirst, opKey }) {
+  function groupSection({ key, title, sub, members, all, filter, hostFirst, opKey }) {
     const updCount = all.reduce((n, e) => n + e.updates, 0);
     const downCount = all.reduce((n, e) => n + e.down, 0);
     const unchecked = all.filter((e) => e.unknown.length);
@@ -1006,6 +1014,7 @@
     const updating = ops.has(opKey);
     const canUpdate = all.some((e) => e.canAct);
     const narrow = narrowedTo(key, all);
+    const open = !!(filter || expanded.has(key));   // after narrowedTo, which may close it
     const listed = members;
     if (narrow) members = members.filter(wantsUpdate);
     const section = document.createElement("section");
@@ -1048,7 +1057,7 @@
       const key = `g:${g.key}`;
       root.appendChild(groupSection({
         key, title: g.name, members: shown, all: g.members, hostFirst: true, opKey: `${key}:all`,
-        open: !!(filter || expanded.has(key)),
+        filter,
         sub: `${g.kind} · ${plural(g.hosts, "host")}`,
       }));
     }
@@ -1058,7 +1067,7 @@
       const ctrs = shownRest.length - stacks;
       root.appendChild(groupSection({
         key: REST_KEY, title: "On one host only", members: shownRest, all: rest, hostFirst: false,
-        opKey: `${REST_KEY}:all`, open: !!(filter || expanded.has(REST_KEY)),
+        opKey: `${REST_KEY}:all`, filter,
         sub: [stacks && plural(stacks, "stack"), ctrs && plural(ctrs, "container")].filter(Boolean).join(" · "),
       }));
     }

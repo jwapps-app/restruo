@@ -376,8 +376,10 @@ on a single host is listed after the groups, under *On one host only*.
 
 In either view, tap the blue count of updates on a header ("⬆ 3 updates") to see only
 the rows that have one, instead of scrolling a long list for them. The count turns solid
-while the list is narrowed; tap it again, or **Show everything**, for the whole list. A
-row stays in view while it is being updated, so its result can be read.
+while the list is narrowed. Tap it again and the section goes back to how it was, closed
+if it was closed; **Show everything** leaves it open on the whole list instead. A row
+stays in view while it is being updated, so its result can be read, and once nothing in
+the section has an update it goes back by itself.
 
 A group's header counts what is down, what has an update and what could not be checked
 across all its hosts. When some copies run the same image on another tag (an agent on
